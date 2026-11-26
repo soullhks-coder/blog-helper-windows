@@ -405,6 +405,7 @@ BLOGSPOT_HOME_URL = "https://draft.blogger.com/home"
 BLOGSPOT_IMAGE_SLOT_PREFIX = "BLOG_HELPER_IMAGE_SLOT_"
 ADSENSE_CHROME_PROFILE_DIR = DATA_DIR / "AdSense Chrome Profile"
 ADSENSE_HOME_URL = "https://www.google.com/adsense/new/u/0/"
+ADSENSE_REFRESH_SECONDS = 600
 THREADS_CHROME_PROFILE_DIR = DATA_DIR / "Threads Chrome Profile"
 THREADS_STORAGE_STATE_FILE = DATA_DIR / "threads-storage-state.json"
 THREADS_HOME_URL = "https://www.threads.com/"
@@ -24572,6 +24573,10 @@ def parse_adsense_dashboard_text(text: str) -> dict[str, str]:
     return values
 
 
+class AdSenseLoginRequiredError(RuntimeError):
+    """The dedicated AdSense session needs an interactive Google sign-in."""
+
+
 def run_adsense_dashboard_playwright(
     result_queue: queue.Queue,
     dashboard_url: str = ADSENSE_HOME_URL,
@@ -24622,24 +24627,27 @@ def run_adsense_dashboard_playwright(
             if "adsense" not in target_url.lower():
                 target_url = ADSENSE_HOME_URL
             page.goto(target_url, wait_until="domcontentloaded")
-            deadline = time.time() + timeout_seconds
+            deadline = time.monotonic() + timeout_seconds
             login_notice_sent = False
+            login_started_at = None
             last_body_text = ""
-            while time.time() < deadline:
+            while time.monotonic() < deadline:
                 pages = list(context.pages) or [page]
                 page = pages[-1]
                 current_url = str(page.url or "")
-                lowered_url = current_url.lower()
-                if (
-                    "accounts.google.com" in lowered_url
-                    or "signin" in lowered_url
-                    or "/adsense/start" in lowered_url
-                ):
-                    if not interactive:
-                        raise RuntimeError(
-                            "애드센스 로그인이 만료되었습니다. 환경설정 → 서비스 연동 → 애드센스에서 다시 연결해 주세요."
+                parsed_url = urlparse(current_url)
+                login_page = (parsed_url.hostname == "accounts.google.com"
+                              or parsed_url.path.startswith("/adsense/start"))
+                if login_page:
+                    # Google can briefly redirect an authenticated session via
+                    # Accounts. Do not label that transient hop as expiry.
+                    if login_started_at is None:
+                        login_started_at = time.monotonic()
+                    if not interactive and time.monotonic() - login_started_at >= 5:
+                        raise AdSenseLoginRequiredError(
+                            "애드센스 로그인이 만료되었습니다. ‘다시 로그인’을 눌러 전용 Chrome에서 로그인해 주세요."
                         )
-                    if not login_notice_sent:
+                    if interactive and not login_notice_sent:
                         result_queue.put(
                             (
                                 "adsense_progress",
@@ -24647,6 +24655,9 @@ def run_adsense_dashboard_playwright(
                             )
                         )
                         login_notice_sent = True
+                    page.wait_for_timeout(1_000)
+                    continue
+                login_started_at = None
                 body_texts: list[str] = []
                 for frame in page.frames:
                     try:
@@ -24657,7 +24668,9 @@ def run_adsense_dashboard_playwright(
                         body_texts.append(frame_text)
                 last_body_text = "\n".join(body_texts)
                 summary = parse_adsense_dashboard_text(last_body_text)
-                if len(summary) >= 4 and "balance" in summary:
+                if (all(summary.get(key) for key in ADSENSE_DASHBOARD_VALUE_LABELS)
+                        and parsed_url.hostname in {"adsense.google.com", "www.google.com"}
+                        and "/adsense/" in parsed_url.path):
                     account_match = re.search(r"/(pub-\d+)(?:/|$)", current_url)
                     account_label = account_match.group(1) if account_match else "Google AdSense"
                     summary.update(
@@ -24696,6 +24709,7 @@ class AdSenseDashboardWorker(threading.Thread):
         self.interactive = interactive
 
     def run(self) -> None:
+        append_runtime_log("ADSENSE", "로그인 확인 시작" if self.interactive else "수익 갱신 시작")
         try:
             result = run_adsense_dashboard_playwright(
                 self.result_queue,
@@ -24705,12 +24719,14 @@ class AdSenseDashboardWorker(threading.Thread):
             result["interactive"] = self.interactive
             self.result_queue.put(("adsense_done", result))
         except Exception as exc:  # pragma: no cover - runtime handling
+            append_runtime_log("ADSENSE", f"수익 갱신 실패 · {type(exc).__name__}")
             self.result_queue.put(
                 (
                     "adsense_error",
                     {
                         "message": str(exc),
                         "interactive": self.interactive,
+                        "login_required": isinstance(exc, AdSenseLoginRequiredError),
                     },
                 )
             )
@@ -27529,6 +27545,11 @@ class KeywordApp(ctk.CTk):
         self.threads_profile_worker: ThreadsProfileWorker | None = None
         self.adsense_worker: AdSenseDashboardWorker | None = None
         self.adsense_worker_interactive = False
+        self._adsense_refresh_job = None
+        self._adsense_refresh_error = ""
+        self._adsense_login_required = False
+        self._adsense_progress_message = ""
+        self._adsense_last_attempt = None
         self.thumbnail_ai_worker: ThumbnailAIWorker | None = None
         self.daum_worker: DaumRealtimeKeywordWorker | None = None
         self.signal_worker: SignalKeywordWorker | None = None
@@ -28705,6 +28726,7 @@ class KeywordApp(ctk.CTk):
             "_automation_queue_refresh_job",
             "_naver_kin_clipboard_job",
             "_sidebar_activity_job",
+            "_adsense_refresh_job",
         ):
             job_id = getattr(self, job_attr, None)
             if job_id is not None:
@@ -30340,9 +30362,15 @@ class KeywordApp(ctk.CTk):
             self.home_adsense_card,
             text="환경설정 → 서비스 연동 → 애드센스에서 Google 계정을 연결해 주세요.",
             anchor="w",
+            justify="left",
+            wraplength=760,
             text_color="#dcecff",
             font=ctk.CTkFont(size=11, weight="bold"),
         )
+        self.home_adsense_status_label._preserve_theme_colors = True
+        self.home_adsense_card.bind("<Configure>", lambda _event:
+            configure_changed(self.home_adsense_status_label, wraplength=max(200,
+                int(self.home_adsense_card.winfo_width() / self.home_adsense_card._get_widget_scaling()) - 44)))
         self.home_adsense_status_label.grid(
             row=2,
             column=0,
@@ -30685,26 +30713,39 @@ class KeywordApp(ctk.CTk):
             return
         connected = bool(self.wordpress_settings.adsense_connected)
         summary = dict(self.wordpress_settings.adsense_summary or {})
+        busy = getattr(self, "adsense_worker", None) is not None
+        error = getattr(self, "_adsense_refresh_error", "")
+        login_required = getattr(self, "_adsense_login_required", False)
         for key, label in labels.items():
             value = str(summary.get(key) or "").strip()
             label.configure(text=value or ("불러오는 중" if connected else "연동 필요"))
         action_button = getattr(self, "home_adsense_action_button", None)
         if action_button is not None:
-            action_button.configure(text="새로고침" if connected else "연동 설정")
+            action_button.configure(
+                text="갱신 중..." if busy else "다시 로그인" if login_required else "새로고침" if connected else "연동 설정",
+                state="disabled" if busy else "normal",
+            )
         status_label = getattr(self, "home_adsense_status_label", None)
         if status_label is not None:
+            status_label.configure(text_color="#fff0c2" if error else "#dcecff")
             if connected:
                 account = self.wordpress_settings.adsense_account_label or "Google AdSense"
                 updated_at = str(summary.get("updated_at") or "").strip()
+                detail = (getattr(self, "_adsense_progress_message", "") if busy else error)
                 status_label.configure(
-                    text=f"{account} · 최근 갱신 {updated_at or '대기 중'} · 오늘 수익은 잠정 예상액입니다."
+                    text=f"{account} · 최근 갱신 {updated_at or '대기 중'} · "
+                         f"{detail or '오늘 수익은 잠정 예상액입니다.'}"
                 )
             else:
                 status_label.configure(
-                    text="환경설정 → 서비스 연동 → 애드센스에서 Google 계정을 연결해 주세요."
+                    text=(getattr(self, "_adsense_progress_message", "") if busy else error)
+                         or "환경설정 → 서비스 연동 → 애드센스에서 Google 계정을 연결해 주세요."
                 )
 
     def _on_home_adsense_action(self) -> None:
+        if getattr(self, "_adsense_login_required", False):
+            self._start_adsense_refresh(force=True, interactive=True)
+            return
         if self.wordpress_settings.adsense_connected:
             self._start_adsense_refresh(force=True)
             return
@@ -30712,14 +30753,37 @@ class KeywordApp(ctk.CTk):
         self._switch_settings_section("ai")
         self._switch_settings_tab("adsense")
 
+    def _cancel_adsense_refresh_timer(self) -> None:
+        job = getattr(self, "_adsense_refresh_job", None)
+        if job is not None:
+            self.after_cancel(job)
+            self._adsense_refresh_job = None
+
+    def _schedule_adsense_refresh(self, delay_ms: int = ADSENSE_REFRESH_SECONDS * 1000) -> None:
+        if (getattr(self, "_app_closing", False)
+                or not self.wordpress_settings.adsense_connected
+                or getattr(self, "_adsense_login_required", False)
+                or getattr(self, "_adsense_refresh_job", None) is not None):
+            return
+        self._adsense_refresh_job = self.after(max(1000, delay_ms), self._run_scheduled_adsense_refresh)
+
+    def _run_scheduled_adsense_refresh(self) -> None:
+        self._adsense_refresh_job = None
+        self._start_adsense_refresh()
+
     def _start_adsense_refresh(
         self,
         force: bool = False,
         interactive: bool = False,
     ) -> None:
-        if self.adsense_worker and self.adsense_worker.is_alive():
+        # A stopped thread may still have its result queued for Tk. Keep the
+        # worker occupied until that event is handled so navigation cannot race it.
+        if self.adsense_worker is not None or getattr(self, "_app_closing", False):
             return
         if not interactive and not self.wordpress_settings.adsense_connected:
+            self._render_home_adsense_summary()
+            return
+        if not interactive and not force and getattr(self, "_adsense_login_required", False):
             self._render_home_adsense_summary()
             return
         summary = dict(self.wordpress_settings.adsense_summary or {})
@@ -30727,33 +30791,35 @@ class KeywordApp(ctk.CTk):
             updated_at_epoch = float(summary.get("updated_at_epoch") or 0)
         except (TypeError, ValueError):
             updated_at_epoch = 0.0
-        if not interactive and not force and time.time() - updated_at_epoch < 600:
-            self._render_home_adsense_summary()
-            return
+        if not interactive and not force:
+            cache_age = time.time() - updated_at_epoch
+            last_attempt = getattr(self, "_adsense_last_attempt", None)
+            attempt_age = time.monotonic() - last_attempt if last_attempt is not None else ADSENSE_REFRESH_SECONDS
+            remaining = max(
+                ADSENSE_REFRESH_SECONDS - cache_age if 0 <= cache_age < ADSENSE_REFRESH_SECONDS else 0,
+                ADSENSE_REFRESH_SECONDS - attempt_age if 0 <= attempt_age < ADSENSE_REFRESH_SECONDS else 0,
+            )
+            if remaining > 0:
+                self._schedule_adsense_refresh(int(remaining * 1000) + 100)
+                self._render_home_adsense_summary()
+                return
+        self._cancel_adsense_refresh_timer()
+        self._adsense_last_attempt = time.monotonic()
+        self._adsense_refresh_error = ""
+        self._adsense_progress_message = "애드센스 로그인을 확인하고 있습니다..." if interactive else "애드센스 수익을 새로고침하고 있습니다..."
         self.adsense_worker_interactive = interactive
         self.adsense_worker = AdSenseDashboardWorker(
             self.result_queue,
             dashboard_url=self.wordpress_settings.adsense_dashboard_url,
             interactive=interactive,
         )
-        if hasattr(self, "home_adsense_action_button"):
-            self.home_adsense_action_button.configure(
-                state="disabled",
-                text="연결 중..." if interactive else "갱신 중...",
-            )
-        if hasattr(self, "adsense_connect_button"):
-            self.adsense_connect_button.configure(
-                state="disabled",
-                text="로그인 확인 중..." if interactive else "갱신 중...",
-            )
-        if hasattr(self, "adsense_refresh_button"):
-            self.adsense_refresh_button.configure(state="disabled")
-        if hasattr(self, "adsense_status_label"):
-            self.adsense_status_label.configure(
-                text="● 애드센스 연결을 확인하고 있습니다...",
-                text_color="#6dadff",
-            )
-        self.adsense_worker.start()
+        self._render_home_adsense_summary()
+        self._render_adsense_settings_summary()
+        try:
+            self.adsense_worker.start()
+        except Exception as exc:
+            self._handle_adsense_error({"message": f"애드센스 갱신을 시작하지 못했습니다: {exc}",
+                                        "interactive": interactive})
 
     def _render_adsense_settings_summary(self) -> None:
         labels = getattr(self, "adsense_settings_value_labels", {})
@@ -30761,14 +30827,18 @@ class KeywordApp(ctk.CTk):
         for key, label in labels.items():
             label.configure(text=str(summary.get(key) or "-"))
         connected = bool(self.wordpress_settings.adsense_connected)
+        busy = getattr(self, "adsense_worker", None) is not None
+        error = getattr(self, "_adsense_refresh_error", "")
         if hasattr(self, "adsense_account_value_label"):
             self.adsense_account_value_label.configure(
                 text=self.wordpress_settings.adsense_account_label or "미연동"
             )
         if hasattr(self, "adsense_connect_button"):
             self.adsense_connect_button.configure(
-                state="normal",
+                state="disabled" if busy else "normal",
                 text=(
+                    "로그인 확인 중..." if self.adsense_worker_interactive else "갱신 중..."
+                ) if busy else (
                     "Google 계정 다시 연결"
                     if connected
                     else "Google 계정 연결 · 로그인"
@@ -30776,14 +30846,19 @@ class KeywordApp(ctk.CTk):
             )
         if hasattr(self, "adsense_refresh_button"):
             self.adsense_refresh_button.configure(
-                state="normal" if connected else "disabled"
+                state="normal" if connected and not busy else "disabled"
             )
         if hasattr(self, "adsense_disconnect_button"):
             self.adsense_disconnect_button.configure(
-                state="normal" if connected else "disabled"
+                state="normal" if connected and not busy else "disabled"
             )
         if hasattr(self, "adsense_status_label"):
-            if connected:
+            if busy or error:
+                self.adsense_status_label.configure(
+                    text=f"● {getattr(self, '_adsense_progress_message', '') if busy else error}",
+                    text_color="#6dadff" if busy else "#ff6b6b",
+                )
+            elif connected:
                 updated_at = str(summary.get("updated_at") or "").strip()
                 self.adsense_status_label.configure(
                     text=f"● 연동 완료 · 최근 갱신 {updated_at or '대기 중'}",
@@ -30797,26 +30872,37 @@ class KeywordApp(ctk.CTk):
 
     def _handle_adsense_done(self, payload: dict) -> None:
         result = payload if isinstance(payload, dict) else {}
+        summary = result.get("summary")
+        if not isinstance(summary, dict) or not all(summary.get(key) for key in ADSENSE_DASHBOARD_VALUE_LABELS):
+            self._handle_adsense_error({"message": "애드센스 수익을 모두 읽지 못했습니다. 이전 수익을 유지합니다.",
+                                        "interactive": bool(result.get("interactive"))})
+            return
+        account_label = str(result.get("account_label") or "Google AdSense").strip()
+        dashboard_url = str(result.get("dashboard_url") or ADSENSE_HOME_URL).strip()
+        try:
+            saved = AppStateStore.update_fields(
+                adsense_connected=True, adsense_account_label=account_label,
+                adsense_dashboard_url=dashboard_url, adsense_summary=dict(summary),
+            )
+            if saved is None:
+                raise OSError("설정 파일이 읽기 전용 상태입니다.")
+        except OSError:
+            self._handle_adsense_error({"message": "애드센스 수익을 저장하지 못했습니다. 이전 수익과 설정을 유지합니다.",
+                                        "interactive": bool(result.get("interactive"))})
+            return
         self.adsense_worker = None
         self.adsense_worker_interactive = False
+        self._adsense_refresh_error = ""
+        self._adsense_login_required = False
+        self._adsense_progress_message = ""
         self.wordpress_settings.adsense_connected = True
-        self.wordpress_settings.adsense_account_label = str(
-            result.get("account_label") or "Google AdSense"
-        ).strip()
-        self.wordpress_settings.adsense_dashboard_url = str(
-            result.get("dashboard_url") or ADSENSE_HOME_URL
-        ).strip()
-        self.wordpress_settings.adsense_summary = dict(result.get("summary") or {})
-        AppStateStore.update_fields(
-            adsense_connected=True,
-            adsense_account_label=self.wordpress_settings.adsense_account_label,
-            adsense_dashboard_url=self.wordpress_settings.adsense_dashboard_url,
-            adsense_summary=self.wordpress_settings.adsense_summary,
-        )
+        self.wordpress_settings.adsense_account_label = account_label
+        self.wordpress_settings.adsense_dashboard_url = dashboard_url
+        self.wordpress_settings.adsense_summary = dict(summary)
         self._render_home_adsense_summary()
         self._render_adsense_settings_summary()
-        if hasattr(self, "home_adsense_action_button"):
-            self.home_adsense_action_button.configure(state="normal", text="새로고침")
+        self._schedule_adsense_refresh()
+        append_runtime_log("ADSENSE", "수익 갱신·저장 완료")
         self._update_quick_status(
             "애드센스 연동 완료",
             f"{self.wordpress_settings.adsense_account_label}\n홈 수익 요약을 갱신했습니다.",
@@ -30829,21 +30915,20 @@ class KeywordApp(ctk.CTk):
         interactive = bool(error_payload.get("interactive"))
         self.adsense_worker = None
         self.adsense_worker_interactive = False
+        self._adsense_refresh_error = message
+        self._adsense_login_required = bool(error_payload.get("login_required")) or getattr(self, "_adsense_login_required", False)
+        self._adsense_progress_message = ""
+        self._cancel_adsense_refresh_timer()
         self._render_home_adsense_summary()
         self._render_adsense_settings_summary()
-        if hasattr(self, "home_adsense_action_button"):
-            self.home_adsense_action_button.configure(state="normal")
-        if hasattr(self, "adsense_status_label"):
-            self.adsense_status_label.configure(
-                text=f"● {message}",
-                text_color="#ff6b6b",
-            )
+        self._schedule_adsense_refresh()
+        append_runtime_log("ADSENSE", f"수익 갱신 보류 · 로그인 필요={self._adsense_login_required} · {message}")
         self._update_quick_status("애드센스 연동 확인 필요", message, "#ff6b6b")
         if interactive:
             messagebox.showwarning("애드센스 연결 실패", message)
 
     def _disconnect_adsense(self) -> None:
-        if self.adsense_worker and self.adsense_worker.is_alive():
+        if self.adsense_worker is not None:
             messagebox.showinfo(
                 "진행 중",
                 "애드센스 연결 확인이 진행 중입니다. 완료 후 다시 시도해 주세요.",
@@ -30867,6 +30952,11 @@ class KeywordApp(ctk.CTk):
         self.wordpress_settings.adsense_account_label = ""
         self.wordpress_settings.adsense_dashboard_url = ADSENSE_HOME_URL
         self.wordpress_settings.adsense_summary = {}
+        self._cancel_adsense_refresh_timer()
+        self._adsense_refresh_error = ""
+        self._adsense_login_required = False
+        self._adsense_progress_message = ""
+        self._adsense_last_attempt = None
         AppStateStore.update_fields(
             adsense_connected=False,
             adsense_account_label="",
@@ -55695,13 +55785,9 @@ class KeywordApp(ctk.CTk):
                     self._handle_home_keywords_done(payload)
                 elif event_type == "adsense_progress":
                     message = str(payload or "애드센스 정보를 불러오는 중...")
-                    if hasattr(self, "home_adsense_status_label"):
-                        self.home_adsense_status_label.configure(text=message)
-                    if hasattr(self, "adsense_status_label"):
-                        self.adsense_status_label.configure(
-                            text=f"● {message}",
-                            text_color="#6dadff",
-                        )
+                    self._adsense_progress_message = message
+                    self._render_home_adsense_summary()
+                    self._render_adsense_settings_summary()
                 elif event_type == "adsense_done":
                     self._handle_adsense_done(payload)
                 elif event_type == "adsense_error":
