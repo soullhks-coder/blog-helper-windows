@@ -41,9 +41,11 @@ def main():
             writing_link_sets=[dict(name="유지할 버튼", enabled=True, links=[
                 dict(button_text="공식 안내", url="https://example.com", position="본문하단")])],
         )
+        settings.thumbnail_presets = api.normalize_thumbnail_presets([], legacy=settings)
+        for index, preset in enumerate(settings.thumbnail_presets):
+            preset.update(auto_title=False, text=f"저장된 썸네일 {index + 1}")
         api.AppStateStore.save(settings, save_secrets=False)
         state_path = root / "app_state.json"
-        initial = json.loads(state_path.read_text(encoding="utf-8"))
         for name in ("_start_remote_agent_if_enabled", "_start_update_check", "_start_update_probe", "_poll_queue",
                      "_automation_publish_scheduler_tick", "_load_version_catalog", "_on_window_configure",
                      "_load_home_dashboard_keywords", "_start_naver_kin_clipboard_monitor",
@@ -68,6 +70,9 @@ def main():
             app.mainloop()
             assert not errors, errors
         try:
+            # Exercise the normal startup UI autosave before AdSense as well:
+            # empty legacy preset lists are legitimately initialized here.
+            app._save_ui_state_now()
             app._start_adsense_refresh(force=True)
             worker.return_value.start.assert_called_once()
             assert app.home_adsense_action_button.cget("state") == "disabled"
@@ -103,8 +108,17 @@ def main():
             summary = copy.deepcopy(settings.adsense_summary)
             summary.update(today="US$0.18", yesterday="US$0.46", updated_at="2026-11-26 18:10",
                            updated_at_epoch=api.time.time())
+            # Compare the state at the actual transaction boundary. A delayed
+            # startup/navigation autosave is independent of revenue refresh.
+            app._save_ui_state_now()
+            initial = json.loads(state_path.read_text(encoding="utf-8"))
+            assert [p["text"] for p in initial["thumbnail_presets"]] == [
+                f"저장된 썸네일 {i + 1}" for i in range(5)]
             app._handle_adsense_done(dict(summary=summary, account_label="pub-fixture",
                                          dashboard_url=settings.adsense_dashboard_url))
+            committed = json.loads(state_path.read_text(encoding="utf-8"))
+            unrelated = lambda payload: {key:value for key,value in payload.items() if not key.startswith("adsense_")}
+            assert unrelated(committed) == unrelated(initial), "Revenue transaction changed unrelated data"
             settle()
             assert app.home_adsense_value_labels["today"].cget("text") == "US$0.18"
             assert "2026-11-26 18:10" in app.home_adsense_status_label.cget("text")

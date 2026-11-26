@@ -10,7 +10,7 @@ from __future__ import annotations
 
 BLOG_HELPER_HISTORY: tuple[dict[str, object], ...] = (
     {
-        "date": "2026-11-26", "version": "v1.3.26", "category": "애드센스 갱신",
+        "date": "2026-11-26", "version": "v1.3.27", "category": "애드센스 갱신",
         "title": "애드센스 로그인 만료 안내와 홈 수익 자동 갱신 개선",
         "request": "Mac에서 홈 Google 예상 수익이 이전 갱신 시각에 멈춘 문제 점검·수정",
         "changes": (
