@@ -26,6 +26,7 @@ import weakref
 import xml.etree.ElementTree as ET
 from settings_persistence import PROFILE_FIELDS, PROFILE_IDENTITIES, SettingsFile, SettingsReadError, merge_settings
 from collections import Counter
+from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -407,7 +408,6 @@ ADSENSE_CHROME_PROFILE_DIR = DATA_DIR / "AdSense Chrome Profile"
 ADSENSE_HOME_URL = "https://www.google.com/adsense/new/u/0/"
 ADSENSE_REFRESH_SECONDS = 600
 THREADS_CHROME_PROFILE_DIR = DATA_DIR / "Threads Chrome Profile"
-THREADS_STORAGE_STATE_FILE = DATA_DIR / "threads-storage-state.json"
 THREADS_HOME_URL = "https://www.threads.com/"
 THREADS_LOGIN_URL = "https://www.threads.com/login"
 TEXT_INPUT_MODE_FAST = "빠른 입력"
@@ -774,7 +774,6 @@ CODEX_DEFAULT_WRITING_MODEL_MIGRATION = "1.1.46:default-writing-model-codex"
 UPDATE_PROBE_INTERVAL_MS = 5 * 60_000
 UPDATE_PROBE_RETRY_MS = 60_000
 TISTORY_COOKIE_KEEP_DAYS = 180
-THREADS_COOKIE_KEEP_DAYS = 180
 NAVER_PLAYWRIGHT_PROFILE_WRITING = "blog_writing"
 NAVER_PLAYWRIGHT_PROFILE_AUTOMATION = "blog_automation"
 NAVER_PLAYWRIGHT_PROFILE_BLOG = "naver_blog"
@@ -3624,6 +3623,7 @@ class WordPressSettings:
     naver_kin_next_action: str = "answer"
     naver_kin_last_questions: list[dict] = field(default_factory=list)
     threads_username: str = ""
+    threads_target_username: str = ""
     threads_auto_publish: bool = False
     threads_post_prompt: str = DEFAULT_THREADS_POST_PROMPT
     adsense_connected: bool = False
@@ -4584,6 +4584,7 @@ class AppStateStore:
             ),
             naver_kin_last_questions=payload.get("naver_kin_last_questions", []),
             threads_username=payload.get("threads_username", ""),
+            threads_target_username=normalize_threads_username(payload.get("threads_target_username")),
             threads_auto_publish=payload.get("threads_auto_publish", False),
             threads_post_prompt=nonempty_text(payload.get("threads_post_prompt"), DEFAULT_THREADS_POST_PROMPT),
             adsense_connected=bool(payload.get("adsense_connected", False)),
@@ -5349,28 +5350,42 @@ class BlogspotClient:
             DailyPublishLimitStore.cancel_reservation(reservation_key)
 
 
-def _threads_profile_from_page(page) -> dict[str, str]:
-    profile_href = ""
-    selectors = (
-        'nav a[href^="/@"]',
-        'a[aria-label*="프로필"][href^="/@"]',
-        'a[href^="/@"][href]:has(img[alt*="프로필"])',
-    )
-    for selector in selectors:
-        try:
-            locator = page.locator(selector)
-            if locator.count() > 0:
-                profile_href = str(locator.last.get_attribute("href") or "").strip()
-                if re.fullmatch(r"/@[^/?#]+/?", profile_href):
-                    break
-        except Exception:
-            continue
-    match = re.fullmatch(r"/@([^/?#]+)/?", profile_href)
-    username = match.group(1) if match else ""
-    return {
-        "username": username,
-        "profile_url": urljoin(THREADS_HOME_URL, profile_href) if username else "",
-    }
+def normalize_threads_username(value: object) -> str:
+    username = str(value or "").strip().removeprefix("@")
+    return username.lower() if re.fullmatch(r"[A-Za-z0-9_.]{1,30}", username) else ""
+
+
+def _verify_threads_profile(page, username: str, timeout_ms: int = 15_000) -> dict[str, str]:
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    profile_url = urljoin(THREADS_HOME_URL, f"/@{username}")
+    page.goto(profile_url, wait_until="domcontentloaded")
+    edit_label = re.compile(r"^(?:프로필 (?:편집|수정)(?:하기)?|Edit profile)$", re.IGNORECASE)
+    edit_button = page.get_by_role("button", name=edit_label)
+    edit_link = page.get_by_role("link", name=edit_label)
+    try:
+        # The edit control belongs to the viewer's own profile and may mount
+        # after the general navigation and composer are already visible.
+        edit_button.or_(edit_link).filter(visible=True).first.wait_for(state="visible", timeout=timeout_ms)
+    except PlaywrightTimeoutError as exc:
+        sign_in = re.compile(r"^(?:로그인|사용자 이름으로 로그인|Log in|Log in with username)$", re.I)
+        signed_out = (page.get_by_role("link", name=sign_in)
+                      .or_(page.get_by_role("button", name=sign_in)).filter(visible=True).count() > 0)
+        if signed_out:
+            raise RuntimeError(
+                "Threads에 로그인이 되어 있지 않습니다. [Chrome에서 로그인]을 눌러 같은 창에서 "
+                "로그인을 마친 뒤 [프로필 연결 확인]을 눌러 주세요."
+            ) from exc
+        raise RuntimeError(
+            f"Threads에서 @{username} 프로필의 편집 권한을 확인하지 못했습니다. "
+            "전용 Chrome에서 게시할 계정으로 전환한 뒤 다시 확인해 주세요."
+        ) from exc
+    address = urlparse(page.url)
+    if (address.scheme != "https"
+            or address.hostname not in {"www.threads.com", "threads.com", "www.threads.net", "threads.net"}
+            or address.path.rstrip("/").casefold() != f"/@{username}"):
+        raise RuntimeError(f"Threads가 @{username} 프로필을 열지 못했습니다. 로그인 계정을 확인해 주세요.")
+    return {"username": username, "profile_url": profile_url}
 
 
 def _threads_composer_button(page):
@@ -5379,45 +5394,6 @@ def _threads_composer_button(page):
         if locator.count() > 0 and locator.last.is_visible():
             return locator.last
     return None
-
-
-def _threads_login_ready(page) -> bool:
-    try:
-        profile = _threads_profile_from_page(page)
-        if profile.get("username"):
-            return True
-        return _threads_composer_button(page) is not None
-    except Exception:
-        return False
-
-
-def _wait_for_threads_login(
-    context,
-    page,
-    result_queue: queue.Queue,
-    login_timeout_seconds: int,
-    progress_event: str = "threads_progress",
-):
-    deadline = time.time() + max(30, int(login_timeout_seconds or 300))
-    login_notice_sent = False
-    while time.time() < deadline:
-        check_writing_cancelled(getattr(result_queue, "cancel_event", None))
-        active_pages = list(context.pages) or [page]
-        page = active_pages[-1]
-        if _threads_login_ready(page):
-            return page
-        if not login_notice_sent:
-            result_queue.put(
-                (
-                    progress_event,
-                    "Threads 전용 Chrome에서 Instagram 계정 로그인을 완료해 주세요...",
-                )
-            )
-            login_notice_sent = True
-        time.sleep(1)
-    raise RuntimeError(
-        "5분 안에 Threads 로그인이 확인되지 않았습니다. 전용 Chrome에서 로그인한 뒤 다시 시도해 주세요."
-    )
 
 
 def _launch_threads_context(playwright):
@@ -5430,7 +5406,6 @@ def _launch_threads_context(playwright):
             headless=False,
             no_viewport=True,
             args=[
-                "--disable-blink-features=AutomationControlled",
                 "--disable-session-crashed-bubble",
                 "--no-first-run",
                 "--no-default-browser-check",
@@ -5440,90 +5415,140 @@ def _launch_threads_context(playwright):
         raise RuntimeError(friendly_threads_automation_error(exc)) from exc
 
 
+class _ThreadsBrowserSession(threading.Thread):
+    """Keep one dedicated browser alive and run all Playwright calls on its owner thread."""
+
+    def __init__(self) -> None:
+        super().__init__(daemon=True, name="threads-browser")
+        self.jobs: queue.Queue = queue.Queue()
+        self.start()
+
+    def run(self) -> None:
+        from contextlib import ExitStack
+
+        context = None
+        browser_closed = threading.Event()
+        with ExitStack() as resources:
+            playwright = None
+            while True:
+                job = self.jobs.get()
+                if job is None:
+                    break
+                action, future = job
+                try:
+                    if playwright is None:
+                        try:
+                            from playwright.sync_api import sync_playwright
+                        except ImportError as exc:
+                            raise RuntimeError("Playwright가 설치되어 있지 않습니다. Blog Helper를 다시 설치해 주세요.") from exc
+                        playwright = resources.enter_context(sync_playwright())
+                    if context is not None and not browser_closed.is_set():
+                        # Yield to Playwright so a user closing Chrome while idle is observed.
+                        pages = context.pages
+                        if pages and not pages[0].is_closed():
+                            try:
+                                pages[0].wait_for_timeout(1)
+                            except Exception:
+                                if not browser_closed.is_set() and not pages[0].is_closed():
+                                    raise
+                    if context is None or browser_closed.is_set() or not context.pages:
+                        if context is not None and not browser_closed.is_set():
+                            context.close()
+                        context = _launch_threads_context(playwright)
+                        browser_closed = threading.Event()
+                        context.on("close", lambda _context, closed=browser_closed: closed.set())
+                    future.set_result(action(context))
+                except Exception as exc:
+                    future.set_exception(exc)
+            if context is not None and not browser_closed.is_set():
+                context.close()
+
+
+_threads_session_lock = threading.Lock()
+_threads_session: _ThreadsBrowserSession | None = None
+
+
+def _with_threads_browser(action):
+    global _threads_session
+    with _threads_session_lock:
+        if _threads_session is None:
+            _threads_session = _ThreadsBrowserSession()
+        future = Future()
+        _threads_session.jobs.put((action, future))
+    return future.result()
+
+
+def _close_threads_browser() -> None:
+    global _threads_session
+    with _threads_session_lock:
+        session = _threads_session
+        _threads_session = None
+        if session is not None:
+            session.jobs.put(None)
+    if session is not None:
+        session.join(timeout=2)
+
+
+def open_threads_login_chrome() -> None:
+    def open_login(context):
+        for page in context.pages:
+            address = urlparse(page.url)
+            if address.hostname in {"www.threads.com", "threads.com"} and address.path.rstrip("/") == "/login":
+                page.bring_to_front()
+                return
+        page = next((page for page in context.pages if page.url == "about:blank"), None)
+        if page is None:
+            page = context.new_page()
+        page.goto(THREADS_LOGIN_URL, wait_until="domcontentloaded", timeout=30_000)
+        page.bring_to_front()
+    _with_threads_browser(open_login)
+
+
 def run_threads_playwright_bootstrap(
     result_queue: queue.Queue,
-    login_timeout_seconds: int = 300,
+    *,
+    expected_username: str = "",
 ) -> tuple[bool, dict[str, str]]:
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError as exc:
-        raise RuntimeError(
-            "Playwright가 설치되어 있지 않습니다. 터미널에서 `python3 -m pip install playwright`를 실행해 주세요."
-        ) from exc
+    username = normalize_threads_username(expected_username)
+    if not username:
+        raise RuntimeError("Threads 설정에 게시할 계정 아이디를 입력해 주세요.")
 
-    with sync_playwright() as playwright:
-        context = _launch_threads_context(playwright)
+    def verify(context):
+        page = context.new_page()
+        page.set_default_navigation_timeout(30_000)
+        result_queue.put(("threads_profile_progress", f"전용 Chrome에서 @{username} 프로필을 확인하고 있습니다..."))
         try:
-            saved_state = load_threads_storage_state()
-            saved_cookies = saved_state.get("cookies", []) if isinstance(saved_state, dict) else []
-            if saved_cookies:
-                context.add_cookies(saved_cookies)
-            page = context.pages[-1] if context.pages else context.new_page()
-            page.set_default_timeout(20_000)
-            page.set_default_navigation_timeout(60_000)
-            result_queue.put(("threads_profile_progress", "Threads 로그인 상태를 확인하고 있습니다..."))
-            page.goto(THREADS_HOME_URL, wait_until="domcontentloaded")
-            if not _threads_login_ready(page):
-                page.goto(THREADS_LOGIN_URL, wait_until="domcontentloaded")
-            page = _wait_for_threads_login(
-                context,
-                page,
-                result_queue,
-                login_timeout_seconds,
-                progress_event="threads_profile_progress",
-            )
-            save_threads_storage_state(context)
-            profile = _threads_profile_from_page(page)
-            if not profile.get("username"):
-                raise RuntimeError("로그인은 확인했지만 Threads 프로필 계정을 찾지 못했습니다.")
-            result_queue.put(
-                (
-                    "threads_profile_progress",
-                    f"Threads 로그인 확인 완료: @{profile['username']}",
-                )
-            )
-            return True, profile
+            return True, _verify_threads_profile(page, username)
         finally:
-            save_threads_storage_state(context)
-            context.close()
+            page.close()
+    return _with_threads_browser(verify)
 
 
 def run_threads_playwright_publish(
     text: str,
     result_queue: queue.Queue,
-    login_timeout_seconds: int = 300,
+    *,
+    expected_username: str = "",
 ) -> dict[str, str]:
     cancel_event = getattr(result_queue, "cancel_event", None)
     check_writing_cancelled(cancel_event)
     text = str(text or "").strip()
     if not text:
         raise RuntimeError("Threads에 게시할 내용이 비어 있습니다.")
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError as exc:
-        raise RuntimeError(
-            "Playwright가 설치되어 있지 않습니다. 터미널에서 `python3 -m pip install playwright`를 실행해 주세요."
-        ) from exc
+    username = normalize_threads_username(expected_username)
+    if not username:
+        raise RuntimeError("환경설정 → 서비스 연동 → Threads에서 게시할 계정 아이디를 먼저 지정해 주세요.")
 
-    with sync_playwright() as playwright:
-        context = _launch_threads_context(playwright)
+    def publish(context):
+        check_writing_cancelled(cancel_event)
+        page = context.new_page()
         try:
-            saved_state = load_threads_storage_state()
-            saved_cookies = saved_state.get("cookies", []) if isinstance(saved_state, dict) else []
-            if saved_cookies:
-                context.add_cookies(saved_cookies)
-            page = context.pages[-1] if context.pages else context.new_page()
             page.set_default_timeout(20_000)
             page.set_default_navigation_timeout(60_000)
             result_queue.put(("threads_progress", "Threads 전용 Chrome 로그인 상태를 확인하고 있습니다..."))
-            page.goto(THREADS_HOME_URL, wait_until="domcontentloaded")
-            if not _threads_login_ready(page):
-                page.goto(THREADS_LOGIN_URL, wait_until="domcontentloaded")
-            page = _wait_for_threads_login(context, page, result_queue, login_timeout_seconds)
+            profile = _verify_threads_profile(page, username)
+            profile_url = profile["profile_url"]
             check_writing_cancelled(cancel_event)
-            profile = _threads_profile_from_page(page)
-            username = str(profile.get("username") or "").strip()
-            profile_url = str(profile.get("profile_url") or "").strip()
 
             result_queue.put(("threads_progress", "Threads 새 글 작성창을 열고 있습니다..."))
             composer_button = _threads_composer_button(page)
@@ -5552,7 +5577,6 @@ def run_threads_playwright_publish(
             check_writing_cancelled(cancel_event)
             publish_button.click()
             dialog.wait_for(state="hidden", timeout=60_000)
-            save_threads_storage_state(context)
 
             post_url = ""
             if profile_url and username:
@@ -5575,8 +5599,8 @@ def run_threads_playwright_publish(
                 "text": text,
             }
         finally:
-            save_threads_storage_state(context)
-            context.close()
+            page.close()
+    return _with_threads_browser(publish)
 
 
 def append_runtime_log(scope: str, message: str) -> None:
@@ -10893,74 +10917,6 @@ def run_blogspot_playwright_automation(
         DailyPublishLimitStore.cancel_reservation(reservation_key)
         if not recovery_backup_failed:
             cleanup_generated_upload_images(reference_image_paths)
-
-
-def is_threads_auth_cookie(cookie: dict) -> bool:
-    domain = str(cookie.get("domain") or "").lower()
-    name = str(cookie.get("name") or "")
-    return (
-        any(host in domain for host in ("threads.com", "threads.net", "instagram.com"))
-        and name
-        and not name.startswith("_ga")
-    )
-
-
-def normalize_threads_storage_state(state: dict) -> dict:
-    if not isinstance(state, dict):
-        return {"cookies": [], "origins": []}
-    normalized_state = dict(state)
-    cookies = normalized_state.get("cookies", [])
-    if not isinstance(cookies, list):
-        normalized_state["cookies"] = []
-        return normalized_state
-
-    persistent_expires = int(time.time()) + (THREADS_COOKIE_KEEP_DAYS * 24 * 60 * 60)
-    normalized_cookies: list[dict] = []
-    seen: set[tuple[str, str, str]] = set()
-    for cookie in cookies:
-        if not isinstance(cookie, dict):
-            continue
-        normalized = dict(cookie)
-        if is_threads_auth_cookie(normalized) and float(normalized.get("expires", -1) or -1) < 0:
-            normalized["expires"] = persistent_expires
-        key = (
-            str(normalized.get("domain") or ""),
-            str(normalized.get("path") or "/"),
-            str(normalized.get("name") or ""),
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        normalized_cookies.append(normalized)
-    normalized_state["cookies"] = normalized_cookies
-    if not isinstance(normalized_state.get("origins", []), list):
-        normalized_state["origins"] = []
-    return normalized_state
-
-
-def load_threads_storage_state() -> dict:
-    if not THREADS_STORAGE_STATE_FILE.exists():
-        return {"cookies": [], "origins": []}
-    try:
-        state = json.loads(THREADS_STORAGE_STATE_FILE.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError):
-        return {"cookies": [], "origins": []}
-    return normalize_threads_storage_state(state)
-
-
-def save_threads_storage_state(context) -> None:
-    try:
-        state = context.storage_state()
-        normalized_state = normalize_threads_storage_state(state)
-        THREADS_STORAGE_STATE_FILE.write_text(
-            json.dumps(normalized_state, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        cookies = normalized_state.get("cookies", [])
-        if cookies:
-            context.add_cookies(cookies)
-    except Exception:
-        pass
 
 
 def is_naver_blog_auth_cookie(cookie: dict) -> bool:
@@ -24736,17 +24692,31 @@ class ThreadsProfileWorker(threading.Thread):
     def __init__(
         self,
         result_queue: queue.Queue,
+        expected_username: str = "",
+        *,
+        open_login: bool = False,
     ) -> None:
         super().__init__(daemon=True)
         self.result_queue = result_queue
+        self.expected_username = expected_username
+        self.open_login = open_login
 
     def run(self) -> None:
         try:
-            _success, profile = run_threads_playwright_bootstrap(self.result_queue)
+            if self.open_login:
+                open_threads_login_chrome()
+                self.result_queue.put(("threads_login_open", None))
+                return
+            _success, profile = run_threads_playwright_bootstrap(
+                self.result_queue, expected_username=self.expected_username,
+            )
             self.result_queue.put(("threads_profile_done", profile))
         except Exception as exc:  # pragma: no cover - runtime handling
+            append_runtime_log("THREADS", f"프로필 확인 실패 · {type(exc).__name__}")
             message = str(exc)
-            if "상세 로그:" not in message:
+            if type(exc).__name__ == "TargetClosedError":
+                message = "Threads 프로필 확인 중 전용 Chrome이 닫혔습니다. 창을 열어 둔 상태로 다시 확인해 주세요."
+            elif "상세 로그:" not in message:
                 message = friendly_threads_automation_error(exc)
             self.result_queue.put(("threads_error", message))
 
@@ -27109,12 +27079,14 @@ class PublishPipelineWorker(threading.Thread):
                         threads_result = run_threads_playwright_publish(
                             threads_text,
                             self.result_queue,
+                            expected_username=self.settings.threads_target_username,
                         )
                         threads_result["blog_url"] = published_url
                         threads_result["message"] = "Threads 자동 게시 완료"
                     except WritingCancelled:
                         raise
                     except Exception as threads_exc:
+                        append_runtime_log("THREADS", f"자동 게시 실패 · {type(threads_exc).__name__}")
                         threads_result = {
                             "error": str(threads_exc),
                             "message": "Threads 자동 게시 실패",
@@ -28698,6 +28670,7 @@ class KeywordApp(ctk.CTk):
         if ime_guard is not None:
             ime_guard.finish()
         self._app_closing = True
+        _close_threads_browser()
         self._cancel_update_probe()
         if self.remote_agent is not None:
             self.remote_agent.stop()
@@ -44333,14 +44306,30 @@ class KeywordApp(ctk.CTk):
             text="전용 Chrome 로그인",
             font=ctk.CTkFont(size=16, weight="bold"),
         ).grid(row=0, column=0, padx=18, pady=(16, 4), sticky="w")
-        ctk.CTkLabel(
+        self.threads_login_hint = ctk.CTkLabel(
             connection_card,
-            text="API 키 없이 Threads 전용 Chrome에 한 번 로그인하면 이후 로그인 상태를 저장해 자동 게시합니다.",
+            text="전용 Chrome에서 로그인한 뒤 창을 그대로 둔 채 [프로필 연결 확인]을 눌러 주세요.",
             text_color=("#5f6f86", "#9aa7bb"),
             font=ctk.CTkFont(size=13),
             wraplength=760,
             justify="left",
-        ).grid(row=1, column=0, padx=18, pady=(0, 16), sticky="w")
+        )
+        self.threads_login_hint.grid(row=1, column=0, padx=18, pady=(0, 12), sticky="w")
+        ctk.CTkLabel(connection_card, text="게시할 Threads 아이디", anchor="w").grid(
+            row=2, column=0, padx=18, pady=(0, 4), sticky="ew",
+        )
+        self.threads_target_username_entry = InputEntry(
+            connection_card, height=38, placeholder_text="@사용자이름",
+        )
+        self.threads_target_username_entry.grid(row=3, column=0, padx=18, pady=(0, 10), sticky="ew")
+        login_actions = ctk.CTkFrame(connection_card, fg_color="transparent")
+        login_actions.grid(row=4, column=0, padx=18, pady=(0, 16), sticky="w")
+        ctk.CTkButton(
+            login_actions, text="Chrome에서 로그인", height=38, command=self._open_threads_login,
+        ).grid(row=0, column=0, padx=(0, 8))
+        ctk.CTkButton(
+            login_actions, text="프로필 연결 확인", height=38, command=self._test_threads_connection,
+        ).grid(row=0, column=1)
 
         self.threads_auto_publish_var = tk.BooleanVar(value=False)
         self.threads_auto_publish_checkbox = ctk.CTkCheckBox(
@@ -44396,17 +44385,6 @@ class KeywordApp(ctk.CTk):
         ).grid(row=0, column=0, sticky="ew")
         ctk.CTkButton(
             button_row,
-            text="로그인 · 프로필 확인",
-            width=210,
-            height=52,
-            corner_radius=16,
-            fg_color="#3468e8",
-            hover_color="#2d5cd0",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            command=self._test_threads_connection,
-        ).grid(row=0, column=1, padx=(12, 0))
-        ctk.CTkButton(
-            button_row,
             text="초기화",
             width=150,
             height=52,
@@ -44415,7 +44393,7 @@ class KeywordApp(ctk.CTk):
             hover_color="#6a768b",
             font=ctk.CTkFont(size=16, weight="bold"),
             command=self._reset_threads_settings,
-        ).grid(row=0, column=2, padx=(12, 0))
+        ).grid(row=0, column=1, padx=(12, 0))
 
         self.threads_status_label = ctk.CTkLabel(
             self.threads_card,
@@ -49107,13 +49085,16 @@ class KeywordApp(ctk.CTk):
             )
         self._refresh_daily_publish_limit_statuses()
         self.threads_auto_publish_var.set(self.wordpress_settings.threads_auto_publish)
+        threads_target = self.wordpress_settings.threads_target_username
+        if threads_target:
+            self.threads_target_username_entry.insert(0, f"@{threads_target}")
         self.threads_post_prompt_box.insert(
             "1.0",
             self.wordpress_settings.threads_post_prompt or DEFAULT_THREADS_POST_PROMPT,
         )
-        if self.wordpress_settings.threads_username:
+        if threads_target and threads_target == normalize_threads_username(self.wordpress_settings.threads_username):
             self.threads_status_label.configure(
-                text=f"● 저장된 프로필: @{self.wordpress_settings.threads_username}",
+                text=f"● 확인한 프로필: @{threads_target}",
                 text_color="#48d980",
             )
         selected_writing_model = writing_model_label(
@@ -51331,6 +51312,7 @@ class KeywordApp(ctk.CTk):
             ),
             naver_kin_last_questions=list(getattr(self, "naver_kin_questions", self.wordpress_settings.naver_kin_last_questions or [])),
             threads_username=self.wordpress_settings.threads_username,
+            threads_target_username=normalize_threads_username(self.threads_target_username_entry.get()),
             threads_auto_publish=self.threads_auto_publish_var.get(),
             threads_post_prompt=self.threads_post_prompt_box.get("1.0", "end").strip() or DEFAULT_THREADS_POST_PROMPT,
             adsense_connected=bool(self.wordpress_settings.adsense_connected),
@@ -52558,6 +52540,11 @@ class KeywordApp(ctk.CTk):
             self._save_ui_state()
 
     def _save_threads_settings(self) -> None:
+        if self.threads_target_username_entry.get().strip() and not normalize_threads_username(
+            self.threads_target_username_entry.get()
+        ):
+            messagebox.showwarning("Threads 아이디 확인", "Threads 아이디만 입력해 주세요. 예: @username")
+            return
         settings = self._read_wordpress_settings(include_prompts=False)
         self.wordpress_settings = settings
         AppStateStore.save(settings, save_secrets=False)
@@ -52569,29 +52556,51 @@ class KeywordApp(ctk.CTk):
         )
 
     def _test_threads_connection(self) -> None:
-        if self.threads_profile_worker and self.threads_profile_worker.is_alive():
+        if self.threads_profile_worker is not None:
             messagebox.showinfo("진행 중", "Threads 연결 확인이 이미 진행 중입니다.")
             return
-        settings = self._read_wordpress_settings(include_prompts=False)
-        self.wordpress_settings = settings
-        AppStateStore.save(settings, save_secrets=False)
+        username = normalize_threads_username(self.threads_target_username_entry.get())
+        if not username:
+            messagebox.showwarning("Threads 아이디 확인", "게시할 Threads 아이디를 입력해 주세요. 예: @username")
+            self.threads_target_username_entry.focus_set()
+            return
+        try:
+            if AppStateStore.update_fields(threads_target_username=username) is None:
+                raise OSError("설정이 읽기 전용입니다.")
+        except OSError as exc:
+            messagebox.showerror("Threads 아이디 저장 실패", str(exc))
+            return
+        self.wordpress_settings.threads_target_username = username
         self.threads_status_label.configure(text="● Threads 전용 Chrome 시작 중...", text_color="#6dadff")
         self._update_quick_status(
             "Threads 로그인 확인 중",
-            "전용 Chrome에서 로그인이 필요하면 직접 완료해 주세요.",
+            f"전용 Chrome에서 @{username} 프로필의 편집 권한을 확인합니다.",
             "#6dadff",
         )
-        self.threads_profile_worker = ThreadsProfileWorker(self.result_queue)
+        self.threads_profile_worker = ThreadsProfileWorker(self.result_queue, username)
+        self.threads_profile_worker.start()
+
+    def _open_threads_login(self) -> None:
+        if self.threads_profile_worker is not None:
+            messagebox.showinfo("Threads 확인 중", "프로필 연결 확인이 끝난 뒤 Chrome에서 로그인해 주세요.")
+            return
+        self.threads_login_hint.configure(text="Threads 전용 Chrome을 열고 있어요.")
+        self.threads_profile_worker = ThreadsProfileWorker(self.result_queue, open_login=True)
         self.threads_profile_worker.start()
 
     def _reset_threads_settings(self) -> None:
+        self.threads_target_username_entry.delete(0, "end")
         self.threads_auto_publish_var.set(False)
         self.threads_post_prompt_box.delete("1.0", "end")
         self.threads_post_prompt_box.insert("1.0", DEFAULT_THREADS_POST_PROMPT)
         self.wordpress_settings.threads_username = ""
+        self.wordpress_settings.threads_target_username = ""
         self.wordpress_settings.threads_auto_publish = False
         self.wordpress_settings.threads_post_prompt = DEFAULT_THREADS_POST_PROMPT
-        AppStateStore.save(self.wordpress_settings, save_secrets=False)
+        AppStateStore.update_fields(
+            threads_username="", threads_target_username="", threads_auto_publish=False,
+            threads_post_prompt=DEFAULT_THREADS_POST_PROMPT,
+        )
         self.threads_status_label.configure(text="● Threads 초기화 완료", text_color="#9aa7bb")
         self._update_quick_status(
             "Threads 설정 초기화",
@@ -56971,6 +56980,12 @@ class KeywordApp(ctk.CTk):
                     message = str(payload or "Threads 로그인 확인 중...")
                     self.threads_status_label.configure(text=f"● {message}", text_color="#6dadff")
                     self._update_quick_status("Threads 로그인 확인 중", message, "#6dadff")
+                elif event_type == "threads_login_open":
+                    self.threads_profile_worker = None
+                    self.threads_login_hint.configure(
+                        text="전용 Chrome에서 로그인한 뒤 창을 그대로 둔 채 [프로필 연결 확인]을 눌러 주세요.",
+                    )
+                    self.threads_status_label.configure(text="● 전용 Chrome에서 로그인 대기", text_color="#6dadff")
                 elif event_type == "threads_progress":
                     message = str(payload or "Threads 작업 진행 중...")
                     if self.active_automation_upload_item_id and hasattr(self, "automation_status_label"):
@@ -56980,26 +56995,40 @@ class KeywordApp(ctk.CTk):
                         self._set_writing_progress(4, message)
                 elif event_type == "threads_profile_done":
                     profile = payload
-                    self.wordpress_settings = self._read_wordpress_settings(include_prompts=False)
-                    self.wordpress_settings.threads_username = str(profile.get("username") or "")
-                    AppStateStore.save(self.wordpress_settings, save_secrets=False)
-                    account_name = self.wordpress_settings.threads_username
+                    self.threads_profile_worker = None
+                    account_name = normalize_threads_username(profile.get("username"))
+                    if not account_name or account_name != normalize_threads_username(
+                        self.threads_target_username_entry.get()
+                    ):
+                        self.threads_status_label.configure(
+                            text="● 게시할 아이디가 변경됐습니다. 프로필을 다시 확인해 주세요.",
+                            text_color="#ff6b6b",
+                        )
+                        continue
+                    if AppStateStore.update_fields(threads_username=account_name) is None:
+                        self.threads_status_label.configure(
+                            text="● 프로필을 확인했지만 설정이 읽기 전용입니다.", text_color="#ff6b6b",
+                        )
+                        continue
+                    self.wordpress_settings.threads_username = account_name
                     self.threads_status_label.configure(
                         text=f"● 로그인 확인 완료: @{account_name}",
                         text_color="#48d980",
                     )
+                    self.threads_login_hint.configure(text=f"@{account_name} 프로필 연결을 확인했어요.")
+                    append_runtime_log("THREADS", "지정한 프로필의 편집 권한 확인 완료")
                     self._update_quick_status(
                         "Threads 로그인 정상",
                         f"Playwright 전용 프로필: @{account_name}",
                         "#48d980",
                     )
-                    self.threads_profile_worker = None
                     messagebox.showinfo(
                         "Threads 로그인 확인",
-                        f"@{account_name} 계정의 전용 Chrome 로그인을 저장했습니다.",
+                        f"전용 Chrome에 @{account_name} 계정이 로그인되어 있습니다.",
                     )
                 elif event_type == "threads_error":
                     self.threads_profile_worker = None
+                    self.threads_login_hint.configure(text=str(payload).split("\n\n", 1)[0], wraplength=650)
                     self.threads_status_label.configure(text="● Threads 연결 실패", text_color="#ff6b6b")
                     self._update_quick_status("Threads 오류", payload, "#ff6b6b")
                     messagebox.showerror("Threads 연결 오류", payload)

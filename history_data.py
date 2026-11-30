@@ -10,6 +10,16 @@ from __future__ import annotations
 
 BLOG_HELPER_HISTORY: tuple[dict[str, object], ...] = (
     {
+        "date": "2026-11-30", "version": "v1.3.28", "category": "Threads 계정 확인",
+        "title": "Threads 게시 계정 지정과 로그인 확인",
+        "request": "로그인 점검에서 다른 Threads 아이디가 표시되거나 프로필을 찾지 못하는 문제 수정",
+        "changes": (
+            "Threads 서비스 연동에서 게시할 아이디를 지정하고 프로필 편집 권한 확인",
+            "전용 Chrome을 다시 시작할 필요 없이 열린 세션에서 로그인 확인과 게시",
+            "자동 게시 단계에서 지정한 계정이 전용 Chrome에 로그인되어 있는지 확인",
+        ),
+    },
+    {
         "date": "2026-11-26", "version": "v1.3.27", "category": "애드센스 갱신",
         "title": "애드센스 로그인 만료 안내와 홈 수익 자동 갱신 개선",
         "request": "Mac에서 홈 Google 예상 수익이 이전 갱신 시각에 멈춘 문제 점검·수정",
