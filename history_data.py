@@ -10,6 +10,15 @@ from __future__ import annotations
 
 BLOG_HELPER_HISTORY: tuple[dict[str, object], ...] = (
     {
+        "date": "2026-12-06", "version": "v1.3.29", "category": "글쓰기 완료 알림",
+        "title": "글작성 완료 팝업 자동 닫기",
+        "request": "글작성 완료 팝업이 뜬 뒤 10초가 지나면 자동으로 닫히도록 개선",
+        "changes": (
+            "완료 팝업을 10초 후 닫고 배경 밝기를 복원한 뒤 키워드 찾기 단계로 돌아갑니다.",
+            "확인이나 보러가기로 먼저 닫으면 자동 닫기 예약도 취소됩니다.",
+        ),
+    },
+    {
         "date": "2026-11-30", "version": "v1.3.28", "category": "Threads 계정 확인",
         "title": "Threads 게시 계정 지정과 로그인 확인",
         "request": "로그인 점검에서 다른 Threads 아이디가 표시되거나 프로필을 찾지 못하는 문제 수정",

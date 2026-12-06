@@ -28161,7 +28161,7 @@ class KeywordApp(ctk.CTk):
                 )
         ctk.CTkLabel(
             card,
-            text="확인을 누르면 작성 단계를 처음부터 다시 시작할 수 있습니다.",
+            text="10초 후 팝업이 닫히고 첫 단계로 돌아갑니다.",
             text_color=palette["muted"],
             font=ctk.CTkFont(size=14),
         ).pack(padx=24, pady=(0, 18))
@@ -28205,6 +28205,18 @@ class KeywordApp(ctk.CTk):
             confirm_button.focus_set()
         except tk.TclError:
             pass
+
+        def close_after_timeout() -> None:
+            if self.writing_complete_dialog is dialog:
+                self._close_writing_complete_dialog_and_reset()
+
+        close_job = self.after(10_000, close_after_timeout)
+
+        def cancel_timeout(event) -> None:
+            if event.widget is dialog:
+                self.after_cancel(close_job)
+
+        tk.Misc.bind(dialog, "<Destroy>", cancel_timeout, add="+")
 
     def _close_writing_complete_dialog_and_reset(self) -> None:
         dialog = self.writing_complete_dialog

@@ -2089,6 +2089,23 @@ def main() -> None:
             settle(120)
             assert not app_module.modal_dimmer(app).active
             assert resolved_color(app.sidebar_frame, "fg_color") == app._theme_palette()["sidebar"]
+
+            app._open_writing_section("publish")
+            schedule = app.after
+
+            def shorten_completion_timeout(delay_ms, callback=None, *args):
+                return schedule(100 if delay_ms == 10_000 else delay_ms, callback, *args)
+
+            with patch.object(app, "after", side_effect=shorten_completion_timeout) as after:
+                app._show_writing_complete_dialog()
+            assert sum(call.args[0] == 10_000 for call in after.call_args_list) == 1
+            settle(260)
+            assert app.writing_complete_dialog is None
+            assert app.active_writing_section == "topic"
+            assert app.grab_current() is None
+            assert not app_module.modal_dimmer(app).active
+            assert resolved_color(app.sidebar_frame, "fg_color") == app._theme_palette()["sidebar"]
+
             # Concurrent completion popups share one scrim and restore the
             # remaining modal grab when the top popup is dismissed.
             app._show_reference_collection_complete_dialog("검증 키워드", 2)
