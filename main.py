@@ -5,6 +5,7 @@ import copy
 import ctypes
 import hashlib
 import io
+import math
 import mimetypes
 import os
 import json
@@ -28159,12 +28160,13 @@ class KeywordApp(ctk.CTk):
                     pady=(0, 9),
                     sticky="e",
                 )
-        ctk.CTkLabel(
+        countdown_label = ctk.CTkLabel(
             card,
-            text="10초 후 팝업이 닫히고 첫 단계로 돌아갑니다.",
+            text="",
             text_color=palette["muted"],
-            font=ctk.CTkFont(size=14),
-        ).pack(padx=24, pady=(0, 18))
+            font=ctk.CTkFont(size=14, weight="bold"),
+        )
+        countdown_label.pack(padx=24, pady=(0, 18))
 
         action_row = ctk.CTkFrame(card, fg_color="transparent")
         action_row.pack(padx=24, pady=(0, 18))
@@ -28206,17 +28208,30 @@ class KeywordApp(ctk.CTk):
         except tk.TclError:
             pass
 
-        def close_after_timeout() -> None:
-            if self.writing_complete_dialog is dialog:
+        close_at = time.monotonic() + 10
+        countdown_job = None
+
+        def update_countdown() -> None:
+            nonlocal countdown_job
+            countdown_job = None
+            if self.writing_complete_dialog is not dialog:
+                return
+            remaining = close_at - time.monotonic()
+            if remaining <= 0:
                 self._close_writing_complete_dialog_and_reset()
+                return
 
-        close_job = self.after(10_000, close_after_timeout)
+            seconds = math.ceil(remaining)
+            countdown_label.configure(text=f"{seconds}초 후 자동으로 닫힙니다.")
+            next_tick_ms = math.ceil((remaining - (seconds - 1)) * 1000)
+            countdown_job = self.after(next_tick_ms, update_countdown)
 
-        def cancel_timeout(event) -> None:
-            if event.widget is dialog:
-                self.after_cancel(close_job)
+        def cancel_countdown(event) -> None:
+            if event.widget is dialog and countdown_job is not None:
+                self.after_cancel(countdown_job)
 
-        tk.Misc.bind(dialog, "<Destroy>", cancel_timeout, add="+")
+        tk.Misc.bind(dialog, "<Destroy>", cancel_countdown, add="+")
+        update_countdown()
 
     def _close_writing_complete_dialog_and_reset(self) -> None:
         dialog = self.writing_complete_dialog

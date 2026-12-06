@@ -10,6 +10,14 @@ from __future__ import annotations
 
 BLOG_HELPER_HISTORY: tuple[dict[str, object], ...] = (
     {
+        "date": "2026-12-06", "version": "v1.3.30", "category": "글쓰기 완료 알림",
+        "title": "글작성 완료 팝업 남은 시간 표시",
+        "request": "완료 팝업에 자동으로 닫히기까지 남은 시간을 표시",
+        "changes": (
+            "완료 팝업에 남은 시간을 10초부터 1초까지 표시합니다.",
+        ),
+    },
+    {
         "date": "2026-12-06", "version": "v1.3.29", "category": "글쓰기 완료 알림",
         "title": "글작성 완료 팝업 자동 닫기",
         "request": "글작성 완료 팝업이 뜬 뒤 10초가 지나면 자동으로 닫히도록 개선",

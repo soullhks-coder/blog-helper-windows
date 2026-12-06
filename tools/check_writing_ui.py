@@ -2091,15 +2091,25 @@ def main() -> None:
             assert resolved_color(app.sidebar_frame, "fg_color") == app._theme_palette()["sidebar"]
 
             app._open_writing_section("publish")
-            schedule = app.after
-
-            def shorten_completion_timeout(delay_ms, callback=None, *args):
-                return schedule(100 if delay_ms == 10_000 else delay_ms, callback, *args)
-
-            with patch.object(app, "after", side_effect=shorten_completion_timeout) as after:
+            with patch.object(app_module, "time", wraps=app_module.time) as clock:
+                clock.monotonic.return_value = 100.0
                 app._show_writing_complete_dialog()
-            assert sum(call.args[0] == 10_000 for call in after.call_args_list) == 1
-            settle(260)
+                card = next(
+                    widget for widget in app.writing_complete_dialog.winfo_children()
+                    if isinstance(widget, app_module.ctk.CTkFrame)
+                )
+                countdown_label = next(
+                    widget for widget in card.winfo_children()
+                    if isinstance(widget, app_module.ctk.CTkLabel)
+                    and widget.cget("text") == "10초 후 자동으로 닫힙니다."
+                )
+                for elapsed, seconds in ((1, 9), (9, 1)):
+                    clock.monotonic.return_value = 100.0 + elapsed
+                    settle(1150)
+                    assert countdown_label.winfo_ismapped()
+                    assert countdown_label.cget("text") == f"{seconds}초 후 자동으로 닫힙니다."
+                clock.monotonic.return_value = 110.0
+                settle(1150)
             assert app.writing_complete_dialog is None
             assert app.active_writing_section == "topic"
             assert app.grab_current() is None
