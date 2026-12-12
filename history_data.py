@@ -10,6 +10,16 @@ from __future__ import annotations
 
 BLOG_HELPER_HISTORY: tuple[dict[str, object], ...] = (
     {
+        "date": "2026-12-12", "version": "v1.3.31", "category": "Windows 화면 전환",
+        "title": "Windows 메뉴 전환과 테마 깜빡임 개선",
+        "request": "Windows에서 메뉴를 이동할 때 느리고 밝은색과 어두운색이 번갈아 보이는 문제 개선",
+        "changes": (
+            "메뉴가 보이기 전에 테마 색상을 적용하고 글쓰기 상단 배경색과 N지식인 탭 전환을 안정화",
+            "같은 내용의 홈 키워드 카드와 키워드 관리 목록을 재사용해 메뉴 재진입 시 렌더링 감소",
+            "사이드바에서 바뀐 버튼의 스타일만 갱신하고 두 테마에서 자동화 대기열 그리기를 메뉴 표시 뒤에 실행",
+        ),
+    },
+    {
         "date": "2026-12-06", "version": "v1.3.30", "category": "글쓰기 완료 알림",
         "title": "글작성 완료 팝업 남은 시간 표시",
         "request": "완료 팝업에 자동으로 닫히기까지 남은 시간을 표시",

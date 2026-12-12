@@ -115,6 +115,7 @@ jobs:
           python -m unittest discover -s tests -p test_automation_v2.py -q
           python -m unittest discover -s tests -p test_automation_schedule.py -q
           python -m unittest discover -s tests -p test_automation_queue_view.py -q
+          python -m unittest discover -s tests -p test_windows_dark_navigation.py -q
           python -m unittest discover -s tests -p test_adsense_refresh.py -q
           python -m unittest discover -s tests -p test_threads_playwright.py -q
           python -c "import customtkinter, certifi, keyring, pillow_heif, playwright, tkinterdnd2, yt_dlp; from PIL import Image; pillow_heif.register_heif_opener(); print('dependency import passed')"
@@ -131,13 +132,19 @@ jobs:
         shell: pwsh
         run: python tools/test_windows_update_installer.py
 
+      - name: Check Windows menu transitions in both themes
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools/check_keyword_library_ui.py
+          python tools/check_writing_ui.py
+
       - name: Check writing UI in dark and light themes
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           python tools/check_settings_persistence_ui.py
           python tools/check_tistory_review_thumbnail.py
-          python tools/check_keyword_library_ui.py
           python tools/check_automation_v2_ui.py
           python tools/check_automation_restart_ui.py
           python tools/check_automation_performance.py
@@ -154,7 +161,6 @@ jobs:
           python tools/check_tistory_numeric_titles.py
           python tools/check_writing_help_ui.py
           python tools/check_menu_help_ui.py
-          python tools/check_writing_ui.py
 
       - name: Build BlogHelper.exe
         shell: pwsh

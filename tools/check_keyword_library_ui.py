@@ -104,6 +104,7 @@ def main():
             panel.input.insert("1.0", "아직 등록하지 않은 임시 키워드")
             row = panel.rows[0]
             panel.selection[row["id"]].set(True)
+            cached_rows = panel.list_frame.winfo_children()
             app.benchmark_mode_var.set(True)
             app._on_benchmark_mode_changed(save=False)
             # Loading into either writing mode must never start any worker,
@@ -123,6 +124,9 @@ def main():
             app._switch_page("keywords")
             panel = app.keyword_library_panel
             assert panel.input.get("1.0", "end-1c") == "아직 등록하지 않은 임시 키워드"
+            if sys.platform == "win32":
+                assert panel.list_frame.winfo_children() == cached_rows
+                assert panel.selection[row["id"]].get()
             panel.destination.set("티스토리 V2")
             panel.selection[panel.rows[0]["id"]].set(True)
             panel.write_button.invoke()
@@ -134,6 +138,7 @@ def main():
             app._switch_page("keywords")
             panel = app.keyword_library_panel
             assert panel.store.counts()["pending"] == 499
+            assert row["id"] not in {visible["id"] for visible in panel.rows}
             panel.history_tab.invoke()
             settle()
             assert len(panel.rows) == 1

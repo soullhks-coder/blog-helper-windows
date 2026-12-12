@@ -50,7 +50,8 @@ class QueueViewTests(unittest.TestCase):
             _normalize_app_theme=lambda _value:'화이트테마', _defer_while_text_composing=lambda *args:False,
             _theme_paint_last_run=0, _theme_paint_refresh_job=None, _theme_palette=lambda:{
                 'shell':'white','sidebar':'white','accent':'blue','muted':'gray'},
-            configure=lambda **values:None, cget=lambda _name:None, _current_page_frame=lambda:object(),
+            configure=lambda **values:None, cget=lambda _name:None,
+            _current_page_frame=lambda:SimpleNamespace(winfo_manager=lambda: 'grid'),
             _refresh_sidebar_navigation_styles=Mock(), _apply_white_contrast_overrides=Mock(),
             _refresh_writing_section_completion_styles=Mock())
         calls = []
@@ -60,7 +61,7 @@ class QueueViewTests(unittest.TestCase):
         app._retint_widget_tree = paint
         app._finish_theme_paint = lambda **kwargs: main.KeywordApp._finish_theme_paint(app, **kwargs)
         main.KeywordApp._finish_theme_paint(app, force=True)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 1 if main.os.name == 'nt' else 2)
         self.assertFalse(app._theme_paint_in_progress)
 
     def test_event_time_budget_yields_without_losing_or_reordering_payloads(self):

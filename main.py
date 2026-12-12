@@ -28994,10 +28994,10 @@ class KeywordApp(ctk.CTk):
             if button is None:
                 continue
             try:
-                button.configure(text_color="#111827", text_color_disabled="#111827")
+                configure_changed(button, text_color="#111827", text_color_disabled="#111827")
             except Exception:
                 try:
-                    button.configure(text_color="#111827")
+                    configure_changed(button, text_color="#111827")
                 except Exception:
                     pass
 
@@ -29158,7 +29158,15 @@ class KeywordApp(ctk.CTk):
             return
         if self._normalize_app_theme(self.wordpress_settings.app_theme) != "화이트테마":
             return
-        if self._defer_while_text_composing("_theme_paint_defer_job", self._finish_theme_paint, 1.2):
+        windows = os.name == "nt"
+        try:
+            active_page = self._current_page_frame()
+            page_is_unmapped = windows and active_page is not None and not active_page.winfo_manager()
+        except (AttributeError, tk.TclError):
+            return
+        if not page_is_unmapped and self._defer_while_text_composing(
+            "_theme_paint_defer_job", self._finish_theme_paint, 1.2,
+        ):
             return
         now = time.monotonic()
         remaining = 0.10 - (now - self._theme_paint_last_run)
@@ -29177,6 +29185,8 @@ class KeywordApp(ctk.CTk):
             self._theme_paint_refresh_job = None
         self._theme_paint_last_run = now
         palette = self._theme_palette()
+        page = getattr(self, "current_page", "home")
+        writing_page = page in {"writing", "tistory_v2"}
         self._theme_paint_in_progress = True
         try:
             configure_changed(self, fg_color=palette["shell"])
@@ -29184,15 +29194,12 @@ class KeywordApp(ctk.CTk):
             configure_changed(self.sidebar_frame, fg_color=palette["sidebar"])
             configure_changed(self.sidebar_title, text=self.wordpress_settings.app_title or "현기쿠", text_color=palette["accent"])
             configure_changed(self.sidebar_version_label, text_color=palette["muted"])
-            self._retint_widget_tree(self.sidebar_frame, palette)
-            active_page = self._current_page_frame()
+            if not windows:
+                self._retint_widget_tree(self.sidebar_frame, palette)
             if active_page is not None:
                 self._retint_widget_tree(active_page, palette)
-            configure_changed(self.shell_frame, fg_color=palette["shell"])
-            configure_changed(self.sidebar_frame, fg_color=palette["sidebar"])
-            configure_changed(self.sidebar_title, text=self.wordpress_settings.app_title or "현기쿠", text_color=palette["accent"])
-            configure_changed(self.sidebar_version_label, text_color=palette["muted"])
-            self._refresh_sidebar_navigation_styles()
+            if not windows:
+                self._refresh_sidebar_navigation_styles()
             scroll_names_by_page = {
                 "home": ("home_scroll",),
                 "writing": ("writing_scroll", "keyword_choice_frame"),
@@ -29208,16 +29215,17 @@ class KeywordApp(ctk.CTk):
                 "thumbnails": ("thumbnails_scroll",),
                 "settings": ("settings_scroll", "theme_scroll", "basic_scroll", "history_scroll"),
             }
-            for scroll_name in scroll_names_by_page.get(getattr(self, "current_page", "home"), ()):
+            for scroll_name in scroll_names_by_page.get("writing" if writing_page else page, ()):
                 scroll_frame = getattr(self, scroll_name, None)
                 if scroll_frame is not None:
                     self._paint_scrollable_background(scroll_frame, palette["shell"])
             category_frame = getattr(self, "category_checkbox_frame", None)
-            if getattr(self, "current_page", "") == "settings" and category_frame is not None:
+            if page == "settings" and category_frame is not None:
                 self._paint_scrollable_background(category_frame, palette["input"])
-            self._apply_white_contrast_overrides()
-            self._refresh_writing_section_completion_styles()
-            if hasattr(self, "naver_kin_fixed_progress_bar"):
+            if writing_page or not windows:
+                self._apply_white_contrast_overrides()
+                self._refresh_writing_section_completion_styles()
+            if (page == "naver_kin" or not windows) and hasattr(self, "naver_kin_fixed_progress_bar"):
                 self._set_naver_kin_progress(
                     self.naver_kin_progress_message,
                     self.naver_kin_progress_fraction,
@@ -29279,12 +29287,23 @@ class KeywordApp(ctk.CTk):
     def _show_only_page_frame(self, page_name: str) -> None:
         mapping = self._page_frame_map()
         selected = mapping.get(page_name)
-        for frame in dict.fromkeys(mapping.values()):
-            if frame is selected:
-                frame.grid(row=0, column=0, sticky="nsew")
-                frame.tkraise()
-            else:
-                frame.grid_remove()
+        if os.name == "nt":
+            # Configure the incoming page before unmapping the outgoing one.
+            # Writing and Tistory V2 can already share the mapped frame.
+            if selected is not None:
+                if selected.winfo_manager() != "grid":
+                    selected.grid(row=0, column=0, sticky="nsew")
+                selected.tkraise()
+            for frame in dict.fromkeys(mapping.values()):
+                if frame is not selected and frame.winfo_manager() == "grid":
+                    frame.grid_remove()
+        else:
+            for frame in dict.fromkeys(mapping.values()):
+                if frame is selected:
+                    frame.grid(row=0, column=0, sticky="nsew")
+                    frame.tkraise()
+                else:
+                    frame.grid_remove()
         dimmer = getattr(self, "_modal_dimmer", None)
         if dimmer is not None:
             for dialog in dimmer.dialogs:
@@ -29496,6 +29515,8 @@ class KeywordApp(ctk.CTk):
         self.grid_rowconfigure(0, weight=1)
 
         palette = self._theme_palette()
+        if os.name == "nt":
+            configure_changed(self, fg_color=palette["shell"])
         self.shell_frame = ctk.CTkFrame(self, fg_color=palette["shell"], corner_radius=0)
         self.shell_frame.grid(row=0, column=0, sticky="nsew")
         self.shell_frame.grid_columnconfigure(1, weight=1)
@@ -30441,11 +30462,11 @@ class KeywordApp(ctk.CTk):
             choices = home_blog_choices(platform, self.wordpress_settings)
             labels = [label for _, label in choices]
             self.home_blog_choice_maps[platform] = {label: name for name, label in choices}
-            menu.configure(values=labels)
+            configure_changed(menu, values=labels)
             writing_menu = getattr(self, "writing_blog_menus", {}).get(platform)
             if writing_menu is not None:
                 self.writing_blog_choice_maps[platform] = dict(self.home_blog_choice_maps[platform])
-                writing_menu.configure(values=labels)
+                configure_changed(writing_menu, values=labels)
             active_field = f"{platform}_active_profile"
             active_name = "wordpress" if platform == "wordpress" else str(
                 getattr(self.wordpress_settings, active_field, "")
@@ -30470,8 +30491,9 @@ class KeywordApp(ctk.CTk):
                 (label for name, label in choices if name == active_name),
                 labels[0],
             )
-            menu.set(active)
-            if writing_menu is not None:
+            if menu.get() != active:
+                menu.set(active)
+            if writing_menu is not None and writing_menu.get() != active:
                 writing_menu.set(active)
 
     def _on_home_blog_selected(self, platform: str, label: str) -> None:
@@ -30975,7 +30997,7 @@ class KeywordApp(ctk.CTk):
         if not hasattr(self, "home_prompt_menu"):
             return
         values = self._prompt_set_menu_values()
-        self.home_prompt_menu.configure(values=values)
+        configure_changed(self.home_prompt_menu, values=values)
         prompt_id = str(
             getattr(self.wordpress_settings, "home_selected_prompt_id", "")
             or self.wordpress_settings.selected_prompt_id
@@ -30985,11 +31007,13 @@ class KeywordApp(ctk.CTk):
         label = self._prompt_set_label(selected) if selected else values[0]
         if label not in values:
             label = values[0]
-        self.home_prompt_menu.set(label)
+        if self.home_prompt_menu.get() != label:
+            self.home_prompt_menu.set(label)
         header_menu = self.__dict__.get("writing_header_prompt_menu")
         if header_menu is not None:
-            header_menu.configure(values=values)
-            header_menu.set(label)
+            configure_changed(header_menu, values=values)
+            if header_menu.get() != label:
+                header_menu.set(label)
         selected = self._prompt_set_by_label(label)
         if selected:
             self.wordpress_settings.home_selected_prompt_id = str(
@@ -31026,6 +31050,8 @@ class KeywordApp(ctk.CTk):
         if self.home_keyword_worker and self.home_keyword_worker.is_alive():
             return
         if self.home_keywords_loaded and not force:
+            if os.name == "nt":
+                return
             self.home_keyword_action_widgets = []
             for source in ("daum", "signal", "loword"):
                 self._render_home_keyword_source(source)
@@ -33314,6 +33340,7 @@ class KeywordApp(ctk.CTk):
         """Keep macOS inactive-window rendering from exposing native gray fills."""
 
         palette = self._theme_palette()
+        corner_radius = 22 if self._normalize_app_theme(self.wordpress_settings.app_theme) == "화이트테마" else 14
         active_page = getattr(self, "current_page", "home")
         button_names = {
             "home": "home_nav_button",
@@ -33339,16 +33366,19 @@ class KeywordApp(ctk.CTk):
                 # A transparent CTkButton can expose a native gray canvas when
                 # macOS moves focus to Chrome or another window. Explicitly
                 # painting both widget layers keeps the sidebar stable.
-                button.configure(
+                changed = configure_changed(
+                    button,
                     bg_color=palette["sidebar"],
                     fg_color=fill_color,
                     hover=False,
                     hover_color=fill_color,
                     border_width=0,
+                    corner_radius=corner_radius,
                     text_color=text_color,
                     text_color_disabled=text_color,
                 )
-                button._on_leave()
+                if changed:
+                    button._on_leave()
             except (AttributeError, tk.TclError):
                 continue
 
@@ -33591,7 +33621,7 @@ class KeywordApp(ctk.CTk):
                 continue
             color = palette["accent"] if page_name == active_page else palette["muted"]
             image = self._bootstrap_sidebar_icon_image(normalized[page_name], color)
-            button.configure(image=image, compound="left")
+            configure_changed(button, image=image, compound="left")
 
     def _on_sidebar_menu_label_changed(self, event=None) -> None:
         self._mark_text_input_activity(event)
@@ -33806,7 +33836,7 @@ class KeywordApp(ctk.CTk):
             height=32,
             highlightthickness=0,
             borderwidth=0,
-            background=palette["card"],
+            background=palette["shell"] if os.name == "nt" else palette["card"],
         )
         self.writing_control_canvas = control_canvas
         control_canvas.grid(row=0, column=0, sticky="ew")
@@ -39425,7 +39455,7 @@ class KeywordApp(ctk.CTk):
                 justify="left",
                 font=ctk.CTkFont(size=14),
             ).grid(row=1, column=0, padx=22, pady=(0, 22), sticky="w")
-            self._finish_theme_paint()
+            self._finish_theme_paint(force=os.name == "nt")
             return
 
         for row, item in enumerate(visible_items):
@@ -39600,7 +39630,7 @@ class KeywordApp(ctk.CTk):
                 hint.grid(row=0, column=1, sticky="ew")
                 hint.bind("<Configure>", lambda _event, widget=hint: configure_changed(widget,
                     wraplength=max(100, int(widget.winfo_width() / widget._get_widget_scaling()) - 8)))
-        self._finish_theme_paint()
+        self._finish_theme_paint(force=os.name == "nt")
 
     def _change_automation_queue_page(self, page: int) -> None:
         self._automation_queue_page = page
@@ -49576,6 +49606,7 @@ class KeywordApp(ctk.CTk):
         return True
 
     def _switch_page(self, page_name: str) -> None:
+        windows = os.name == "nt"
         for name in ("automation_keyword_dialog", "automation_schedule_dialog"):
             editor = self.__dict__.get(name)
             if editor is not None and page_name != "automation":
@@ -49599,7 +49630,7 @@ class KeywordApp(ctk.CTk):
                 # dark page is remapped. Rebuild only this small paginated view
                 # on return, retaining the paste buffer, filter and selection.
                 old_panel = self.keyword_library_panel
-                rebuild = (old_panel is not None and sys.platform == "darwin"
+                rebuild = (old_panel is not None and not windows and sys.platform == "darwin"
                            and self.wordpress_settings.app_theme == "블랙테마"
                            and self.current_page != "keywords")
                 if old_panel is None or rebuild:
@@ -49616,7 +49647,7 @@ class KeywordApp(ctk.CTk):
                     self.__dict__.get("menu_help_buttons", {}).pop("keywords.library", None)
                     self._install_menu_help("keywords", self.keyword_library_panel)
                 else:
-                    self.keyword_library_panel.refresh()
+                    self.keyword_library_panel.refresh(only_if_changed=windows)
             except Exception as exc:
                 messagebox.showerror("키워드 관리 열기 실패", str(exc), parent=self)
                 return
@@ -49630,28 +49661,35 @@ class KeywordApp(ctk.CTk):
             refresh_sidebar_styles()
         if hasattr(self, "_apply_sidebar_menu_icons"):
             self._apply_sidebar_menu_icons()
+        if windows and hasattr(self, "shell_frame"):
+            # Apply the destination's palette before it is mapped. A deferred
+            # white-theme pass can expose its built-in dark colors on entry.
+            self._finish_theme_paint(force=True)
         self._show_only_page_frame(page_name)
         if page_name == "home":
             self._refresh_home_blog_menus()
-            self._layout_home_control_card()
-            self.after(80, self._layout_home_control_card)
-            self.home_thumbnail_menu.set(
-                f"썸네일·카드{normalize_thumbnail_preset_index(self.default_thumbnail_preset_index) + 1}"
-            )
+            if not windows:
+                self._layout_home_control_card()
+                self.after(80, self._layout_home_control_card)
+            thumbnail_label = f"썸네일·카드{normalize_thumbnail_preset_index(self.default_thumbnail_preset_index) + 1}"
+            if self.home_thumbnail_menu.get() != thumbnail_label:
+                self.home_thumbnail_menu.set(thumbnail_label)
             self._refresh_home_prompt_menu()
             self._refresh_home_publish_counts()
             self._render_home_adsense_summary()
-            self.after(80, self._load_home_dashboard_keywords)
+            if not windows or not self.home_keywords_loaded:
+                self.after(80, self._load_home_dashboard_keywords)
             self.after(650, self._start_adsense_refresh)
         if page_name in {"writing", "tistory_v2"}:
             self._refresh_home_blog_menus()
-            self.writing_control_canvas.configure(background=self._theme_palette()["card"])
-            self.after(80, self._refresh_writing_control_canvas)
+            if not windows:
+                self.writing_control_canvas.configure(background=self._theme_palette()["card"])
+                self.after(80, self._refresh_writing_control_canvas)
         if page_name == "automation":
             selector = self.__dict__.get("automation_v2_blog_selector")
             if selector is not None:
                 selector.refresh()
-            if self._is_windows_dark_theme():
+            if windows:
                 # Make navigation visible before rebuilding a potentially long
                 # queue. This keeps the Windows UI responsive at display scale.
                 self._schedule_automation_queue_refresh()
@@ -49666,7 +49704,7 @@ class KeywordApp(ctk.CTk):
             self.keyword_library_panel.destination_changed()
         if hasattr(self, "_start_naver_kin_clipboard_monitor"):
             if page_name == "naver_kin":
-                if hasattr(self, "naver_kin_tab_frames"):
+                if not windows and hasattr(self, "naver_kin_tab_frames"):
                     naver_kin_tab = (
                         getattr(self, "active_naver_kin_tab", "writing") or "writing"
                     )
@@ -49693,7 +49731,7 @@ class KeywordApp(ctk.CTk):
                 self._start_naver_kin_clipboard_monitor()
             elif hasattr(self, "_stop_naver_kin_clipboard_monitor"):
                 self._stop_naver_kin_clipboard_monitor()
-        if hasattr(self, "shell_frame"):
+        if not windows and hasattr(self, "shell_frame"):
             self._finish_theme_paint()
 
     def _use_managed_keyword(self, keyword: str, destination: str = "writing", *, wiki_keyword: str = "") -> None:
@@ -49798,13 +49836,6 @@ class KeywordApp(ctk.CTk):
         self._switch_page("writing")
         self._open_writing_section("article")
         self.article_progress_label.configure(text=f"티스토리 V2 본문 이미지 {len(figures)}장을 적용했습니다. 자동 발행은 실행하지 않았습니다.")
-
-    def _is_windows_dark_theme(self) -> bool:
-        return (
-            os.name == "nt"
-            and self._normalize_app_theme(getattr(self.wordpress_settings, "app_theme", "블랙테마"))
-            == "블랙테마"
-        )
 
     def _schedule_automation_queue_refresh(self, delay_ms: int = 60) -> None:
         refresh_job = getattr(self, "_automation_queue_refresh_job", None)

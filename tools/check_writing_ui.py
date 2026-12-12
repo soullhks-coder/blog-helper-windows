@@ -1882,8 +1882,11 @@ def main() -> None:
 
             # Naver Knowledge iN keeps direct URL collection and progress visible
             # in both themes without exercising a real account or network.
-            app._switch_page("naver_kin")
-            settle(700)
+            with patch.object(app, "_switch_naver_kin_tab", wraps=app._switch_naver_kin_tab) as tab_switch:
+                app._switch_page("naver_kin")
+                settle(700)
+                if sys.platform == "win32":
+                    tab_switch.assert_not_called()
             visible_texts = []
             pending = [app.naver_kin_page]
             while pending:
@@ -2188,12 +2191,26 @@ def main() -> None:
             app._switch_thumbnail_preset(0)
             app.geometry("1500x1000+30+35")
             settle(220)
+            if sys.platform == "win32":
+                with patch.object(app.home_nav_button, "configure", wraps=app.home_nav_button.configure) as repaint:
+                    app._switch_page("settings")
+                    app._switch_page("prompts")
+                    settle(120)
+                    repaint.assert_not_called()
             for page_name, page_frame in app._page_frame_map().items():
                 app._switch_page(page_name)
                 page_frame = app._page_frame_map()[page_name]  # lazy pages can replace their placeholder
+                if sys.platform == "win32" and page_name in {"writing", "tistory_v2"}:
+                    assert app.writing_control_canvas.cget("background") == app._theme_palette()["shell"]
                 settle(220)
-                app._finish_theme_paint(force=True)
-                settle(80)
+                if sys.platform == "win32":
+                    mapped = [frame for frame in dict.fromkeys(app._page_frame_map().values()) if frame.winfo_ismapped()]
+                    assert mapped == [page_frame], (page_name, mapped)
+                    if page_name in {"writing", "tistory_v2"}:
+                        assert app.writing_control_canvas.cget("background") == app._theme_palette()["shell"]
+                else:
+                    app._finish_theme_paint(force=True)
+                    settle(80)
                 assert_input_outlines(page_frame)
                 selected_nav = getattr(app, sidebar_button_names[page_name])
                 assert resolved_color(selected_nav, "text_color") == app._theme_palette()["accent"]

@@ -264,8 +264,16 @@ class KeywordLibraryPage(ctk.CTkFrame):
             self.dialogs["messagebox"].showerror("키워드 관리", f"키워드 작업 중 문제가 생겼습니다. 목록을 다시 열어 저장 상태를 확인해 주세요.\n\n{exc}", parent=self.app)
             return None
 
-    def refresh(self):
+    def refresh(self, *, only_if_changed=False):
         def load():
+            try:
+                stamp = self.store.path.stat().st_mtime_ns
+            except FileNotFoundError:
+                stamp = None
+            view_context = (self.history, self.group_id, self.search.get())
+            if (only_if_changed and stamp is not None and stamp == self._last_stamp
+                    and view_context == self._view_context):
+                return
             self.refresh_groups()
             counts = self.store.counts(group_id=self.group_id)
             rows, total = self.store.list(history=self.history, search=self.search.get(), offset=self.offset,
@@ -279,7 +287,7 @@ class KeywordLibraryPage(ctk.CTkFrame):
             self.rows, self.selection = rows, {}
             self.wiki_edit_buttons = {}
             self._view_context = (self.history, self.group_id, self.search.get())
-            self._last_stamp = self.store.path.stat().st_mtime_ns
+            self._last_stamp = stamp if stamp is not None else self.store.path.stat().st_mtime_ns
             for widget in self.list_frame.winfo_children():
                 widget.destroy()
             self.select_all.deselect()

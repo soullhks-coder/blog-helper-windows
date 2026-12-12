@@ -1,13 +1,8 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import main
-
-
-class _ButtonStub:
-    def configure(self, **_kwargs) -> None:
-        pass
 
 
 def _release_button_class():
@@ -43,43 +38,66 @@ def _release_button_class():
 
 
 class WindowsDarkNavigationTests(unittest.TestCase):
-    def _app_stub(self, current_page: str = "writing"):
+    def test_automation_page_is_styled_and_shown_before_windows_queue_refresh(self) -> None:
+        for theme in ("블랙테마", "화이트테마"):
+            with self.subTest(theme=theme):
+                events = []
+                app = SimpleNamespace(
+                    current_page="writing",
+                    wordpress_settings=main.WordPressSettings(app_theme=theme),
+                    shell_frame=object(),
+                    _page_frame_map=lambda: {"automation": object()},
+                    _finish_theme_paint=lambda **options: events.append(("paint", options["force"])),
+                    _show_only_page_frame=lambda page: events.append(("show", page)),
+                    _refresh_automation_queue=Mock(),
+                    _schedule_automation_queue_refresh=lambda: events.append(("schedule", "automation")),
+                )
+                with patch.object(main.os, "name", "nt"):
+                    main.KeywordApp._switch_page(app, "automation")
+                self.assertEqual(events, [("paint", True), ("show", "automation"), ("schedule", "automation")])
+                app._refresh_automation_queue.assert_not_called()
+
+    def test_windows_naver_navigation_keeps_the_current_tab(self) -> None:
         app = SimpleNamespace(
-            current_page=current_page,
-            wordpress_settings=main.WordPressSettings(app_theme="블랙테마"),
+            current_page="writing",
+            active_naver_kin_tab="settings",
+            naver_kin_tab_frames={"writing": object(), "settings": object()},
+            _page_frame_map=lambda: {"naver_kin": object()},
+            _show_only_page_frame=Mock(),
+            _switch_naver_kin_tab=Mock(),
+            _start_naver_kin_clipboard_monitor=Mock(),
+            after=Mock(),
         )
-        app._normalize_app_theme = main.KeywordApp._normalize_app_theme.__get__(app)
-        app._is_windows_dark_theme = main.KeywordApp._is_windows_dark_theme.__get__(app)
-        return app
-
-    def test_automation_page_is_shown_before_windows_queue_refresh(self) -> None:
-        app = self._app_stub()
-        events = []
-        app._page_frame_map = lambda: {"automation": object()}
-        app._theme_palette = lambda: {
-            "accent": "accent",
-            "muted": "muted",
-            "selected": "selected",
-            "hover": "hover",
-        }
-        for name in (
-            "writing_nav_button",
-            "automation_nav_button",
-            "naver_blog_nav_button",
-            "naver_kin_nav_button",
-            "public_data_nav_button",
-            "prompt_nav_button",
-            "settings_nav_button",
-        ):
-            setattr(app, name, _ButtonStub())
-        app._show_only_page_frame = lambda page: events.append(("show", page))
-        app._refresh_automation_queue = lambda: events.append(("refresh", "automation"))
-        app._schedule_automation_queue_refresh = lambda: app._refresh_automation_queue()
-
         with patch.object(main.os, "name", "nt"):
-            main.KeywordApp._switch_page(app, "automation")
+            main.KeywordApp._switch_page(app, "naver_kin")
+        app._show_only_page_frame.assert_called_once_with("naver_kin")
+        app._start_naver_kin_clipboard_monitor.assert_called_once()
+        app._switch_naver_kin_tab.assert_not_called()
+        app.after.assert_not_called()
+        self.assertEqual(app.active_naver_kin_tab, "settings")
 
-        self.assertEqual(events, [("show", "automation"), ("refresh", "automation")])
+    def test_windows_activates_incoming_frame_before_hiding_old_frame(self) -> None:
+        calls = Mock()
+        calls.incoming.winfo_manager.return_value = ""
+        calls.outgoing.winfo_manager.return_value = "grid"
+        calls.hidden.winfo_manager.return_value = ""
+        app = SimpleNamespace(_page_frame_map=lambda: {
+            "home": calls.outgoing, "writing": calls.incoming,
+            "tistory_v2": calls.incoming, "settings": calls.hidden,
+        })
+        with patch.object(main.os, "name", "nt"):
+            main.KeywordApp._show_only_page_frame(app, "tistory_v2")
+        self.assertEqual([call[0] for call in calls.mock_calls if not call[0].endswith("winfo_manager")],
+                         ["incoming.grid", "incoming.tkraise", "outgoing.grid_remove"])
+
+    def test_windows_reuses_loaded_home_keyword_cards(self) -> None:
+        app = SimpleNamespace(home_keyword_worker=None, home_keywords_loaded=True,
+                              home_keyword_action_widgets=[object()], _render_home_keyword_source=Mock())
+        actions = app.home_keyword_action_widgets
+        with patch.object(main.os, "name", "nt"):
+            main.KeywordApp._load_home_dashboard_keywords(app)
+        self.assertIs(app.home_keyword_action_widgets, actions)
+        app._render_home_keyword_source.assert_not_called()
 
     def test_windows_dark_release_uses_real_pointer_bounds(self) -> None:
         button_class = _release_button_class()

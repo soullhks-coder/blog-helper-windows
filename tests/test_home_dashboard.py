@@ -248,6 +248,16 @@ class HomeDashboardTests(unittest.TestCase):
 
     def test_home_selector_does_not_display_inactive_profile_as_selected(self) -> None:
         class Menu:
+            def __init__(self) -> None:
+                self.values = []
+                self.selected = ""
+
+            def cget(self, name):
+                return getattr(self, name)
+
+            def get(self):
+                return self.selected
+
             def configure(self, **values):
                 self.values = values["values"]
 
