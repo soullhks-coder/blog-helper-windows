@@ -55,6 +55,20 @@ def main():
             with Image.open(path) as image:
                 assert image.size == (width, height), (style, image.size)
             print(f'{sys.platform}: real PNG export {style} {width}x{height} passed', flush=True)
+
+        background_path = app.GENERATED_UPLOAD_DIR / "writing-publish-smoke" / "thumbnail.png"
+        worker = app.PublishImagePreparationWorker(
+            [app.PublishPng(svg, max(width, height), background_path, "썸네일")],
+            "<p>본문</p>", "글 제목", [], False,
+        )
+        worker.start()
+        worker.join(timeout=50)
+        assert not worker.is_alive() and worker.error is None, worker.error
+        with Image.open(background_path) as image:
+            assert image.size == (width, height)
+        worker.cancel()
+        assert not background_path.exists()
+
         if args.output:
             sheet = Image.new("RGB", (4*260, 2*285), "#edf1f7")
             draw = ImageDraw.Draw(sheet)

@@ -10,6 +10,16 @@ from __future__ import annotations
 
 BLOG_HELPER_HISTORY: tuple[dict[str, object], ...] = (
     {
+        "date": "2026-12-13", "version": "v1.3.32", "category": "Windows 글쓰기 안정화",
+        "title": "Windows 썸네일·발행 단계 응답 없음 완화",
+        "request": "Windows 자동 글쓰기에서 썸네일·발행 단계로 진입할 때 멈추는 현상 방어",
+        "changes": (
+            "글쓰기 발행용 썸네일과 카드뉴스 이미지를 백그라운드에서 생성하고 확인합니다.",
+            "이미지 준비가 실패하거나 75초를 넘기면 원고를 보존하고 업로드를 중단합니다.",
+            "Windows 화면이 장시간 응답하지 않으면 로컬 로그에 진단 정보를 남깁니다.",
+        ),
+    },
+    {
         "date": "2026-12-12", "version": "v1.3.31", "category": "Windows 화면 전환",
         "title": "Windows 메뉴 전환과 테마 깜빡임 개선",
         "request": "Windows에서 메뉴를 이동할 때 느리고 밝은색과 어두운색이 번갈아 보이는 문제 개선",

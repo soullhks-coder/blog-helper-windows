@@ -9,7 +9,111 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 from unittest.mock import Mock, patch
+
+
+def check_publish_image_preparation(app, api, settle):
+    """Exercise the Tk event loop while PNG rendering is deliberately blocked."""
+    from PIL import Image
+
+    body = "<h2>첫 소제목</h2><p>첫 본문입니다.</p><h2>둘째 소제목</h2><p>둘째 본문입니다.</p>"
+    title = "발행 준비 테스트"
+    app.article_title_entry.delete(0, "end")
+    app.article_title_entry.insert(0, title)
+    app._select_blog_writing_target("tistory")
+    app.inline_images_enabled_var.set(True)
+    app.writing_inline_images_provider_menu.set("카드뉴스 생성")
+    app.writing_inline_images_count_menu.set("2")
+    settings = app._read_wordpress_settings()
+    assert settings.inline_images_enabled and settings.inline_images_provider == "카드뉴스 생성"
+    assert settings.target_platforms == ["tistory"]
+    assert app._build_tistory_write_url(settings)
+
+    for outcome in ("timeout", "edited", "stopped", "invalid_png", "success"):
+        app.article_editor.delete("1.0", "end")
+        app.article_editor.insert("1.0", body)
+        app.cardnews_specs = []
+        app.cardnews_image_paths = []
+        app.writing_auto_progress_var.set(True)
+        app.writing_auto_run_active = True
+        app.writing_auto_stage = "publish"
+        entered = threading.Event()
+        resume = threading.Event()
+        rendered = []
+
+        def render(svg, destination, size, label):
+            assert threading.current_thread() is not threading.main_thread()
+            assert "<svg" in svg
+            entered.set()
+            assert resume.wait(5), "Tk did not release the blocked background renderer"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if outcome == "invalid_png" and len(rendered) == 1:
+                destination.write_text("not a PNG", encoding="utf-8")
+            else:
+                Image.new("RGB", (32, 32), "white").save(destination)
+            rendered.append(destination)
+            return destination
+
+        with (
+            patch.object(api, "render_svg_to_png", side_effect=render),
+            patch.object(api, "PublishPipelineWorker") as publisher,
+            patch.object(api, "PUBLISH_IMAGE_PREPARATION_TIMEOUT_SECONDS", 0.1 if outcome == "timeout" else 10),
+        ):
+            publisher.return_value.is_alive.return_value = False
+            if sys.platform == "win32":
+                app._auto_publish_current_article()
+            else:
+                app._prepare_windows_publish_images(settings, title, body)
+            worker = app._publish_image_worker
+            assert worker is not None and entered.wait(2), (
+                outcome, getattr(worker, "error", None), app.publish_status_label.cget("text"),
+            )
+            assert app.writing_auto_run_active
+            assert app._writing_keyword_selection_locked()
+            publisher.assert_not_called()
+            heartbeat = Mock()
+            app.after(10, heartbeat)
+            settle(300 if outcome == "timeout" else 30)
+            heartbeat.assert_called_once()
+            try:
+                if outcome == "timeout":
+                    assert app.publish_pipeline_button.cget("state") == "normal"
+                    assert app.article_editor.get("1.0", "end").strip() == body
+                    assert not app.writing_auto_run_active
+                elif outcome == "edited":
+                    app.article_editor.insert("end", "검토하며 수정한 문장")
+                elif outcome == "stopped":
+                    app._stop_writing_publishing()
+                    assert not app.article_editor.get("1.0", "end").strip()
+                    app.article_title_entry.insert(0, title)
+                else:
+                    assert app.publish_pipeline_button.cget("state") == "disabled"
+                    assert worker.is_alive()
+            finally:
+                resume.set()
+                worker.join(timeout=3)
+            settle(280)
+            assert not worker.is_alive()
+            if outcome == "success":
+                publisher.return_value.start.assert_called_once()
+                assert len(rendered) == 3
+                assert publisher.call_args.kwargs["title"] == title
+                assert publisher.call_args.kwargs["article_html"].count("blog-helper-cardnews-image") == 2
+                assert all(path.is_file() for path in rendered)
+                assert app.article_editor.get("1.0", "end").count("blog-helper-cardnews-image") == 2
+                api.cleanup_generated_upload_images(rendered)
+            else:
+                publisher.assert_not_called()
+                assert all(not path.exists() for path in rendered)
+                if outcome in {"edited", "invalid_png"}:
+                    assert app.publish_pipeline_button.cget("state") == "normal"
+                if outcome == "edited":
+                    assert "검토하며 수정한 문장" in app.article_editor.get("1.0", "end")
+                if outcome == "invalid_png":
+                    assert app.article_editor.get("1.0", "end").strip() == body
+    app.publish_progress_bar.stop()
+    print(f"{sys.platform}: Windows image preparation remains responsive, fences late results and publishes complete images only", flush=True)
 
 
 def main() -> None:
@@ -2634,6 +2738,8 @@ def main() -> None:
                         assert menu.winfo_x() + menu.winfo_width() <= picker.winfo_x(), (geometry, kind, field)
                         assert picker.winfo_x() + picker.winfo_width() <= menu.master.winfo_width() + 1
             print(f'{sys.platform} {args.theme}: seven background styles, live previews/SVG, custom colors, five-set and per-card restoration, narrow layouts passed', flush=True)
+            if args.theme == "light":
+                check_publish_image_preparation(app, app_module, settle)
             print(f"{sys.platform} {args.theme}: icons, targets, fixed accordion, data/export preservation, slides, responsive layout passed")
         finally:
             faulthandler.cancel_dump_traceback_later()

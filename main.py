@@ -369,6 +369,7 @@ else:
 DATA_DIR = Path(os.environ.get("BLOG_HELPER_DATA_DIR", str(DEFAULT_DATA_DIR))).expanduser().resolve()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 GENERATED_UPLOAD_DIR = DATA_DIR / "Generated Uploads"
+PUBLISH_IMAGE_PREPARATION_TIMEOUT_SECONDS = 75
 DESIGN_ASSET_DIR = DATA_DIR / "Design Assets"
 STATE_FILE = DATA_DIR / "app_state.json"
 KEYWORD_LIBRARY_FILE = DATA_DIR / "keyword-library.sqlite3"
@@ -1715,11 +1716,12 @@ def render_svg_to_png(svg_markup: str, destination: Path, size: int, failure_lab
                 browser = playwright.chromium.launch(
                     executable_path=str(require_google_chrome_executable()),
                     headless=True,
+                    timeout=15_000,
                 )
                 try:
                     page = browser.new_page(viewport={"width": size, "height": size})
-                    page.set_content(svg_markup, wait_until="load")
-                    page.locator("svg").screenshot(path=str(destination), omit_background=False)
+                    page.set_content(svg_markup, wait_until="load", timeout=15_000)
+                    page.locator("svg").screenshot(path=str(destination), omit_background=False, timeout=15_000)
                 finally:
                     browser.close()
         except Exception as exc:
@@ -1737,6 +1739,7 @@ def render_svg_to_png(svg_markup: str, destination: Path, size: int, failure_lab
             capture_output=True,
             text=True,
             check=False,
+            timeout=25,
         )
         rendered_path = temp_path / "image.svg.png"
         if result.returncode != 0 or not rendered_path.exists():
@@ -6589,6 +6592,12 @@ def remove_cardnews_image_figures(article_html: str) -> str:
     return pattern.sub("", article_html or "")
 
 
+def insert_cardnews_sources(article_html: str, paths: list[Path], title: str) -> str:
+    figures = [build_cardnews_image_figure(path, title, index) for index, path in enumerate(paths, start=1)]
+    updated_html = insert_inline_image_figures(remove_cardnews_image_figures(article_html), figures)
+    return compact_inline_image_sources_for_editor(updated_html, title)
+
+
 def compact_inline_image_sources_for_editor(article_html: str, title: str = "") -> str:
     pattern = re.compile(
         r"<figure\b(?=[^>]*blog-helper-inline-image)(?=[^>]*data-blog-helper-inline-image-path=['\"]([^'\"]+)['\"])[^>]*>.*?</figure>",
@@ -6772,12 +6781,18 @@ def cleanup_generated_upload_images(paths: list[str | Path]) -> int:
         if not is_in_data_dir:
             continue
         is_named_generated_file = image_path.name.startswith(safe_prefixes)
-        is_generated_upload = image_path.parent == generated_upload_dir
+        is_writing_export = (
+            image_path.parent.parent == generated_upload_dir
+            and image_path.parent.name.startswith("writing-publish-")
+        )
+        is_generated_upload = image_path.parent == generated_upload_dir or is_writing_export
         if not (is_named_generated_file or is_generated_upload):
             continue
         try:
             image_path.unlink()
             deleted_count += 1
+            if is_writing_export:
+                image_path.parent.rmdir()
         except OSError:
             continue
     return deleted_count
@@ -26737,6 +26752,80 @@ class ArticleGenerationWorker(threading.Thread):
         return insert_inline_image_figures(article_html, figures)
 
 
+@dataclass(frozen=True)
+class PublishPng:
+    svg: str
+    size: int
+    destination: Path
+    label: str
+
+
+class PublishImagePreparationWorker(threading.Thread):
+    """Render the frozen image inputs without accessing the Tk interpreter."""
+
+    def __init__(
+        self, images: list[PublishPng], article_html: str, title: str, links: list[dict], links_enabled: bool,
+    ) -> None:
+        super().__init__(daemon=True, name="publish-image-preparation")
+        self.images = tuple(images)
+        self.article_html = article_html
+        self.title = title
+        self.links = links
+        self.links_enabled = links_enabled
+        self.error: Exception | None = None
+        self.completed_images = 0
+        self._cancelled = threading.Event()
+        self._lock = threading.Lock()
+        self._finished = False
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled.set()
+            finished = self._finished
+        if finished:
+            self._discard_images()
+
+    def _discard_images(self) -> None:
+        cleanup_generated_upload_images([image.destination for image in self.images])
+        try:
+            self.images[0].destination.parent.rmdir()
+        except OSError:
+            pass
+
+    def run(self) -> None:
+        try:
+            for image in self.images:
+                check_writing_cancelled(self._cancelled)
+                render_svg_to_png(image.svg, image.destination, image.size, image.label)
+                check_writing_cancelled(self._cancelled)
+                if not image.destination.stat().st_size:
+                    raise RuntimeError(f"{image.label} PNG 파일이 비어 있습니다.")
+                if Image is not None:
+                    with Image.open(image.destination) as png:
+                        if png.format != "PNG":
+                            raise RuntimeError(f"{image.label}을(를) PNG로 저장하지 못했습니다.")
+                        png.verify()
+                self.completed_images += 1
+            self.article_html = append_external_link_buttons(
+                hydrate_inline_image_placeholders(self.article_html, self.title),
+                self.links,
+                enabled=self.links_enabled,
+            )
+        except WritingCancelled:
+            pass
+        except Exception as exc:
+            self.error = exc
+            append_runtime_log(
+                "publish-images", f"PNG {self.completed_images}/{len(self.images)} · {type(exc.__cause__ or exc).__name__}",
+            )
+        finally:
+            with self._lock:
+                self._finished = True
+                discard = self._cancelled.is_set() or self.error is not None
+            if discard:
+                self._discard_images()
+
+
 class PublishPipelineWorker(threading.Thread):
     def __init__(
         self,
@@ -28697,6 +28786,7 @@ class KeywordApp(ctk.CTk):
         if ime_guard is not None:
             ime_guard.finish()
         self._app_closing = True
+        self._cancel_publish_image_preparation()
         _close_threads_browser()
         self._cancel_update_probe()
         if self.remote_agent is not None:
@@ -33416,7 +33506,9 @@ class KeywordApp(ctk.CTk):
             for name in writing_worker_names
         )
         panel = self.__dict__.get("tistory_v2_panel")
-        writing_running = writing_running or bool(panel and panel.busy) or bool(self.__dict__.get("writing_v2_publish_pending"))
+        writing_running = writing_running or bool(panel and panel.busy) or bool(
+            self.__dict__.get("writing_v2_publish_pending") or self.__dict__.get("_publish_image_worker")
+        )
         if not str(getattr(self, "active_automation_upload_item_id", "") or "").strip():
             writing_running = writing_running or any(
                 self._worker_is_running(getattr(self, name, None))
@@ -34274,7 +34366,11 @@ class KeywordApp(ctk.CTk):
         if not self.writing_auto_run_active or not self.writing_auto_progress_var.get():
             return
         self._run_publish_pipeline()
-        if not (self.pipeline_worker and self.pipeline_worker.is_alive()) and not self.__dict__.get("writing_v2_publish_pending"):
+        if not (
+            (self.pipeline_worker and self.pipeline_worker.is_alive())
+            or self.__dict__.get("writing_v2_publish_pending")
+            or self.__dict__.get("_publish_image_worker")
+        ):
             self._stop_writing_auto_progress()
 
     def _is_widget_inside_scroll_frame(self, widget, scroll_frame: ctk.CTkScrollableFrame) -> bool:
@@ -48276,19 +48372,15 @@ class KeywordApp(ctk.CTk):
         messagebox.showinfo("썸네일 저장 완료", f"썸네일을 PNG로 저장했습니다.\n{exported_path}")
 
     def _export_thumbnail_png(self, destination: Path | None = None) -> Path:
-        target_path = destination or THUMBNAIL_EXPORT_FILE
+        image = self._thumbnail_png_input(destination or THUMBNAIL_EXPORT_FILE)
+        return render_svg_to_png(image.svg, image.destination, image.size, image.label)
+
+    def _thumbnail_png_input(self, destination: Path) -> PublishPng:
         width = max(200, self._safe_int(self.thumbnail_width_entry.get(), 400))
         height = max(200, self._safe_int(self.thumbnail_height_entry.get(), 400))
         font_size = max(20, self._safe_int(self.thumbnail_font_size_entry.get(), 56))
-
-        target_path.parent.mkdir(parents=True, exist_ok=True)
         svg_markup = self._build_thumbnail_svg(width, height, font_size)
-        return render_svg_to_png(
-            svg_markup,
-            target_path,
-            max(width, height),
-            "썸네일",
-        )
+        return PublishPng(svg_markup, max(width, height), destination, "썸네일")
 
     def _export_default_thumbnail_png(
         self,
@@ -48297,6 +48389,11 @@ class KeywordApp(ctk.CTk):
         randomize_border: bool = False,
     ) -> Path:
         """발행용으로 지정한 프리셋을 렌더링하고 편집 중이던 탭은 복원한다."""
+        return self._with_default_thumbnail_preset(
+            lambda: self._export_thumbnail_png(destination), title_override, randomize_border,
+        )
+
+    def _with_default_thumbnail_preset(self, prepare, title_override: str, randomize_border: bool = False):
         self._save_active_thumbnail_preset()
         original_index = normalize_thumbnail_preset_index(
             getattr(self, "active_thumbnail_preset_index", 0)
@@ -48321,7 +48418,7 @@ class KeywordApp(ctk.CTk):
                 refresh_preview=False,
                 apply_cardnews=False,
             )
-            return self._export_thumbnail_png(destination)
+            return prepare()
         finally:
             self.thumbnail_presets = original_presets
             self.active_thumbnail_preset_index = original_index
@@ -48619,10 +48716,7 @@ class KeywordApp(ctk.CTk):
                 messagebox.showwarning("카드뉴스 없음", "먼저 카드뉴스 생성을 실행해 주세요.")
             return False
         title = self.article_title_entry.get().strip() or self.generated_article_title or "본문 카드뉴스"
-        article_html = remove_cardnews_image_figures(self.article_editor.get("1.0", "end").strip())
-        figures = [build_cardnews_image_figure(path, title, index) for index, path in enumerate(existing_paths, start=1)]
-        updated_html = insert_inline_image_figures(article_html, figures)
-        updated_html = compact_inline_image_sources_for_editor(updated_html, title)
+        updated_html = insert_cardnews_sources(self.article_editor.get("1.0", "end").strip(), existing_paths, title)
         self.article_editor.delete("1.0", "end")
         self.article_editor.insert("1.0", updated_html)
         self.generated_article_html = updated_html
@@ -48711,16 +48805,14 @@ class KeywordApp(ctk.CTk):
         return re.sub(r"\s+", " ", text).strip()
 
     def _export_body_cardnews_png(self, destination: Path, heading: str, summary: str, index: int, total: int) -> Path:
+        image = self._cardnews_png_input(destination, heading, summary, index, total)
+        return render_svg_to_png(image.svg, image.destination, image.size, image.label)
+
+    def _cardnews_png_input(self, destination: Path, heading: str, summary: str, index: int, total: int) -> PublishPng:
         width = max(400, self._safe_int(self.cardnews_width_entry.get(), 1024))
         height = max(400, self._safe_int(self.cardnews_height_entry.get(), 1024))
         svg_markup = self._build_body_cardnews_svg(width, height, heading, summary, index, total)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        return render_svg_to_png(
-            svg_markup,
-            destination,
-            max(width, height),
-            "카드뉴스",
-        )
+        return PublishPng(svg_markup, max(width, height), destination, "카드뉴스")
 
     def _build_body_cardnews_svg(self, width: int, height: int, heading: str, summary: str, index: int, total: int) -> str:
         border_color = self._thumbnail_color_value(self.cardnews_border_color_menu.get()) or "#3468e8"
@@ -49381,6 +49473,7 @@ class KeywordApp(ctk.CTk):
         if scope is not None:
             scope.cancel()
         self._writing_run_queue = None
+        self._cancel_publish_image_preparation()
         self._stop_writing_auto_progress()
         self.writing_v2_publish_pending = False
         self.writing_v2_pending_auto = False
@@ -53835,7 +53928,7 @@ class KeywordApp(ctk.CTk):
         if getattr(self, "active_automation_upload_item_id", ""):
             return True
         panel = self.__dict__.get("tistory_v2_panel")
-        if (panel and panel.busy) or self.__dict__.get("writing_v2_publish_pending"):
+        if (panel and panel.busy) or self.__dict__.get("writing_v2_publish_pending") or self.__dict__.get("_publish_image_worker"):
             return True
         if (
             self.writing_auto_run_active
@@ -54000,6 +54093,9 @@ class KeywordApp(ctk.CTk):
         self.article_worker.start()
 
     def _add_current_post_to_automation_queue(self) -> None:
+        if self.__dict__.get("_publish_image_worker") is not None:
+            messagebox.showinfo("이미지 준비 중", "현재 글의 이미지 준비가 끝난 뒤 대기열에 추가해 주세요.", parent=self)
+            return
         if self._is_tistory_v2_writing():
             messagebox.showinfo("티스토리 V2", "이 화면의 [썸네일 완료 후 업로드]로 진행하거나, 키워드 관리에서 여러 키워드를 V2 자동화 대기열에 넣어 주세요.")
             return
@@ -55319,25 +55415,28 @@ class KeywordApp(ctk.CTk):
             messagebox.showerror("미리보기 실패", str(exc))
 
     def _run_publish_pipeline(self) -> None:
+        if self.__dict__.get("_publish_image_worker") is not None:
+            return
         if self.__dict__.get("_stopped_writing_workers"):
             self._stopped_writing_workers = [worker for worker in self.__dict__.get("_stopped_writing_workers", []) if worker.is_alive()]
             if self._stopped_writing_workers:
                 messagebox.showinfo("중단 처리 중", "이전 글쓰기 작업을 정리하고 있습니다. 잠시 후 업로드를 다시 눌러 주세요.", parent=self)
                 return
-        if not self._ensure_cardnews_ready_for_publish():
+        if self.active_automation_upload_item_id or (self.pipeline_worker and self.pipeline_worker.is_alive()) or (
+            self.tistory_automation_worker and self.tistory_automation_worker.is_alive()
+        ):
+            messagebox.showinfo("진행 중", "현재 업로드 파이프라인이 실행 중입니다.")
+            return
+        prepare_off_thread = sys.platform == "win32" and not self._is_tistory_v2_writing()
+        if not prepare_off_thread and not self._ensure_cardnews_ready_for_publish():
             messagebox.showerror(
                 "카드뉴스 준비 실패",
                 "본문 카드뉴스를 생성하거나 본문에 반영하지 못했습니다. 카드뉴스 설정을 확인한 뒤 다시 시도해 주세요.",
             )
             return
-        article_html = self._get_current_article_html()
-        if not article_html.strip():
+        article_html = self.article_editor.get("1.0", "end").strip() if prepare_off_thread else self._get_current_article_html()
+        if not article_html.strip() or (prepare_off_thread and article_html.startswith("생성된 글이 여기에 표시됩니다.")):
             messagebox.showwarning("생성 필요", "먼저 글 작성 단계를 완료해 주세요.")
-            return
-        if (self.pipeline_worker and self.pipeline_worker.is_alive()) or (
-            self.tistory_automation_worker and self.tistory_automation_worker.is_alive()
-        ):
-            messagebox.showinfo("진행 중", "현재 업로드 파이프라인이 실행 중입니다.")
             return
 
         base_settings = self._read_wordpress_settings()
@@ -55386,9 +55485,19 @@ class KeywordApp(ctk.CTk):
             )
             return
         self.wordpress_settings = base_settings
-        AppStateStore.save(base_settings)
         try:
-            title = self.article_title_entry.get().strip() or self.generated_article_title or self._selected_or_manual_keyword()
+            AppStateStore.save(base_settings)
+        except OSError as exc:
+            if not prepare_off_thread:
+                raise
+            append_runtime_log("publish-images", f"발행 설정 저장 실패 · {type(exc).__name__}")
+            self._publish_image_preparation_failed("발행 설정을 저장하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+            return
+        title = self.article_title_entry.get().strip() or self.generated_article_title or self._selected_or_manual_keyword()
+        if prepare_off_thread:
+            self._prepare_windows_publish_images(settings, title, article_html)
+            return
+        try:
             if self._is_tistory_v2_writing():
                 thumbnail_path = self.tistory_v2_controls.export_thumbnail(title, self._generated_thumbnail_export_path(title))
             else:
@@ -55400,10 +55509,16 @@ class KeywordApp(ctk.CTk):
             messagebox.showerror("썸네일 준비 실패", str(exc))
             return
 
+        self._start_publish_pipeline(settings, title, article_html, thumbnail_path, v2_deck=v2_deck)
+
+    def _start_publish_pipeline(
+        self, settings: WordPressSettings, title: str, article_html: str, thumbnail_path: Path,
+        *, v2_deck=None, metadata_html: str | None = None,
+    ) -> None:
         focus_keyword, tag_names = build_focus_keyword_and_tags(
             self.current_keyword or self.article_title_entry.get().strip(),
             self._selected_or_manual_keyword() or self.article_title_entry.get().strip(),
-            f"{self.article_title_entry.get().strip()}\n{article_html}",
+            f"{self.article_title_entry.get().strip()}\n{article_html if metadata_html is None else metadata_html}",
         )
         slug = slugify_korean_text(self.article_title_entry.get().strip() or focus_keyword)
         meta_description = build_meta_description(
@@ -55429,7 +55544,7 @@ class KeywordApp(ctk.CTk):
         self._set_writing_progress(4, "썸네일과 본문 이미지를 준비해 선택한 블로그로 업로드하고 있습니다.", 0.08)
         self.pipeline_worker = PublishPipelineWorker(
             settings=settings,
-            title=self.article_title_entry.get().strip() or self.generated_article_title or self._selected_or_manual_keyword(),
+            title=title,
             article_html=article_html,
             thumbnail_path=str(thumbnail_path),
             focus_keyword=focus_keyword,
@@ -55444,7 +55559,151 @@ class KeywordApp(ctk.CTk):
         )
         self.pipeline_worker.start()
 
+    def _windows_publish_cardnews(self, stamp: int) -> tuple[list[Path], list[PublishPng]]:
+        self._activate_default_thumbnail_card_set_for_publish()
+        if not self.cardnews_specs and not self._load_body_cardnews_slides(show_warning=False):
+            raise ValueError("본문 카드뉴스 내용을 준비하지 못했습니다.")
+        self._save_active_cardnews_slide()
+        self._merge_saved_cardnews_styles()
+        count = max(1, min(self._safe_int(self.writing_inline_images_count_menu.get(), 2), 4))
+        specs = self.cardnews_specs[:count]
+        paths = [Path(path) for path in self.cardnews_image_paths if Path(path).is_file()]
+        if len(paths) >= len(specs):
+            return paths[:len(specs)], []
+        inputs = []
+        original_style = self._current_cardnews_style()
+        try:
+            for index, spec in enumerate(specs, start=1):
+                self._apply_cardnews_style(spec.get("style"), refresh_preview=False)
+                path = DATA_DIR / f"body-cardnews-{stamp}-{index}.png"
+                inputs.append(self._cardnews_png_input(path, spec["heading"], spec["summary"], index, len(specs)))
+        finally:
+            self._apply_cardnews_style(original_style, refresh_preview=True)
+        return [image.destination for image in inputs], inputs
+
+    def _windows_publish_destinations(self) -> tuple:
+        destinations = {
+            "wordpress": (self.blog_url_entry, self.username_entry, self.post_mode_menu),
+            "tistory": (self.tistory_blog_url_entry, self.tistory_write_url_entry, self.tistory_active_profile_var,
+                        self.tistory_auto_publish_var, self.tistory_save_mode_var),
+            "blogspot": (self.blogspot_blog_url_entry, self.blogspot_blog_id_entry, self.blogspot_active_profile_var,
+                         self.blogspot_auto_publish_var, self.blogspot_save_mode_var),
+        }
+        return tuple((platform, tuple(control.get() for control in destinations[platform]))
+                     for platform in self._selected_writing_targets())
+
+    def _prepare_windows_publish_images(self, settings: WordPressSettings, title: str, article_html: str) -> None:
+        stamp = time.time_ns()
+        thumbnail_path = GENERATED_UPLOAD_DIR / f"writing-publish-{stamp}" / build_thumbnail_filename(title)
+        paths = []
+        card_images = []
+        try:
+            if settings.inline_images_enabled and settings.inline_images_provider == "카드뉴스 생성":
+                paths, card_images = self._windows_publish_cardnews(stamp)
+                if not paths:
+                    raise ValueError("본문 카드뉴스를 준비하지 못했습니다.")
+            thumbnail = self._with_default_thumbnail_preset(lambda: self._thumbnail_png_input(thumbnail_path), title)
+        except Exception as exc:
+            append_runtime_log("publish-images", f"입력 준비 실패 · {type(exc).__name__}")
+            self._publish_image_preparation_failed("썸네일 또는 카드뉴스 설정을 확인한 뒤 다시 시도해 주세요.")
+            return
+
+        links = self._current_writing_links()
+        links_enabled = self._writing_links_are_enabled()
+        destinations = self._windows_publish_destinations()
+        keywords = (self.current_keyword, self._selected_or_manual_keyword())
+        was_auto = self.writing_auto_run_active
+        scope = self._writing_result_queue()
+        editor_html = insert_cardnews_sources(article_html, paths, title) if paths else article_html
+        worker = PublishImagePreparationWorker([thumbnail, *card_images], editor_html, title, links, links_enabled)
+        self._publish_image_worker = worker
+        self.publish_pipeline_button.configure(state="disabled", text="이미지 준비 중...")
+        self.publish_status_label.configure(text="썸네일과 카드뉴스를 준비하고 있습니다.", text_color="#6dadff")
+        self.publish_progress_bar.configure(mode="indeterminate")
+        self.publish_progress_bar.start()
+        self._set_writing_progress(4, "썸네일과 카드뉴스를 준비하고 있습니다.", 0.06)
+        timeout = PUBLISH_IMAGE_PREPARATION_TIMEOUT_SECONDS
+        deadline = time.monotonic() + timeout
+
+        def check_images() -> None:
+            self._publish_image_poll_job = None
+            if self.__dict__.get("_publish_image_worker") is not worker:
+                return
+            if time.monotonic() >= deadline:
+                self._cancel_publish_image_preparation()
+                append_runtime_log("publish-images", f"{timeout}초 제한 · PNG {worker.completed_images}/{len(worker.images)}")
+                self._publish_image_preparation_failed(f"이미지 준비 시간이 {timeout}초를 넘었습니다. 잠시 후 다시 시도해 주세요.")
+                return
+            if worker.is_alive():
+                self._publish_image_poll_job = self.after(200, check_images)
+                return
+            self._publish_image_worker = None
+            if worker.error is not None:
+                self._publish_image_preparation_failed("이미지 파일을 만들지 못했습니다. Chrome과 카드뉴스 설정을 확인해 주세요.")
+                return
+            current_title = self.article_title_entry.get().strip() or self.generated_article_title or self._selected_or_manual_keyword()
+            if (
+                scope.cancel_event.is_set() or scope is not self.__dict__.get("_writing_run_queue")
+                or (was_auto and not self.writing_auto_run_active)
+                or current_title != title or self.article_editor.get("1.0", "end").strip() != article_html
+                or (self.current_keyword, self._selected_or_manual_keyword()) != keywords
+                or self._windows_publish_destinations() != destinations
+                or self._current_writing_links() != links or self._writing_links_are_enabled() != links_enabled
+            ):
+                worker.cancel()
+                self._publish_image_preparation_failed("준비 중 글이나 발행 설정이 바뀌었습니다. 확인한 뒤 다시 업로드해 주세요.")
+                return
+            if paths:
+                self.cardnews_image_paths = [str(path) for path in paths]
+                self.cardnews_list_label.configure(
+                    text="\n".join(f"{index}. {path.name}" for index, path in enumerate(paths, 1)),
+                    text_color="#48d980",
+                )
+                if editor_html != article_html:
+                    self.article_editor.delete("1.0", "end")
+                    self.article_editor.insert("1.0", editor_html)
+                    self.generated_article_html = editor_html
+                self.cardnews_status_label.configure(
+                    text=f"본문에 카드뉴스 {len(paths)}장을 자동 반영했습니다.", text_color="#48d980",
+                )
+                self._save_ui_state()
+            self.publish_progress_bar.stop()
+            self._start_publish_pipeline(settings, title, worker.article_html, thumbnail_path, metadata_html=editor_html)
+
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            self._cancel_publish_image_preparation()
+            append_runtime_log("publish-images", f"이미지 작업 시작 실패 · {type(exc).__name__}")
+            self._publish_image_preparation_failed("이미지 준비를 시작하지 못했습니다. 다시 시도해 주세요.")
+            return
+        self._publish_image_poll_job = self.after(200, check_images)
+
+    def _cancel_publish_image_preparation(self) -> None:
+        worker = self.__dict__.pop("_publish_image_worker", None)
+        if worker is None:
+            return
+        job = self.__dict__.pop("_publish_image_poll_job", None)
+        if job is not None:
+            self.after_cancel(job)
+        worker.cancel()
+        if worker.is_alive():
+            self._stopped_writing_workers = [*self.__dict__.get("_stopped_writing_workers", []), worker]
+
+    def _publish_image_preparation_failed(self, detail: str) -> None:
+        self._stop_writing_auto_progress()
+        self.publish_progress_bar.stop()
+        self.publish_progress_bar.configure(mode="determinate")
+        self.publish_progress_bar.set(0)
+        self.publish_pipeline_button.configure(state="normal", text="썸네일 완료 후 업로드")
+        self.publish_status_label.configure(text=detail, text_color="#ff6b6b")
+        self.keyword_status_label.configure(text="이미지 준비를 중단했습니다. 작성한 글은 현재 화면에 남아 있습니다.")
+        self._set_writing_progress(4, detail, state="error")
+
     def _retry_tistory_automation(self) -> None:
+        if self.__dict__.get("_publish_image_worker") is not None:
+            messagebox.showinfo("이미지 준비 중", "현재 글의 이미지 준비가 끝난 뒤 다시 눌러 주세요.", parent=self)
+            return
         if any(worker.is_alive() for worker in self.__dict__.get("_stopped_writing_workers", [])):
             messagebox.showinfo("중단 처리 중", "이전 작업의 브라우저를 정리하고 있습니다. 잠시 후 다시 눌러 주세요.", parent=self)
             return
@@ -58130,4 +58389,13 @@ if __name__ == "__main__":
                 from windows_runtime import start_frozen_startup_probe
 
                 start_frozen_startup_probe(app, Path(startup_test_report), app_started)
-        app.mainloop()
+        if os.name == "nt":
+            from windows_ui_watchdog import watch_ui_loop
+
+            stop_ui_watchdog = watch_ui_loop(app, DATA_DIR / "blog-helper-ui-hang.log")
+            try:
+                app.mainloop()
+            finally:
+                stop_ui_watchdog()
+        else:
+            app.mainloop()
