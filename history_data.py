@@ -10,6 +10,17 @@ from __future__ import annotations
 
 BLOG_HELPER_HISTORY: tuple[dict[str, object], ...] = (
     {
+        "date": "2026-12-17", "version": "v1.3.33", "category": "Windows 실행 안정화",
+        "title": "Windows 홈 화면의 응답 지연과 시작 리소스 부담 완화",
+        "request": "Windows 실행 중 응답 정지 및 메모리 리소스 부족 표시 점검",
+        "changes": (
+            "공공데이터 화면과 저장된 목록은 해당 메뉴를 열 때 구성합니다.",
+            "스크롤바와 드롭다운이 그려지는 동안 Tk의 레이아웃 갱신이 중첩되지 않도록 조정했습니다.",
+            "시작 후 애드센스 자동 조회를 늦추고 Windows가 메모리 부족을 감지하면 이후에 조회합니다.",
+            "시작 및 응답 지연 진단에 앱 메모리와 Windows GUI 리소스 수를 기록합니다.",
+        ),
+    },
+    {
         "date": "2026-12-13", "version": "v1.3.32", "category": "Windows 글쓰기 안정화",
         "title": "Windows 썸네일·발행 단계 응답 없음 완화",
         "request": "Windows 자동 글쓰기에서 썸네일·발행 단계로 진입할 때 멈추는 현상 방어",

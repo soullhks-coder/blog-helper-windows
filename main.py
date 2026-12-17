@@ -27479,6 +27479,9 @@ class KeywordApp(ctk.CTk):
         self._automation_startup_schedule_applied = False
         self._automation_startup_schedule_error = ""
         if os.name == "nt":
+            from windows_ui_resources import install_deferred_canvas_paint
+
+            install_deferred_canvas_paint(ctk)
             _update_packaged_startup_splash("설정 불러오는 중...\n잠시만 기다려 주세요.")
             try:
                 ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("kr.soullhk.bloghelper")
@@ -27663,7 +27666,7 @@ class KeywordApp(ctk.CTk):
         }
         self.home_keywords_loaded = False
         self.home_reference_launch_context: dict | None = None
-        self.public_data_events: list[dict] = []
+        self.public_data_events: list[dict] = list(self.wordpress_settings.public_data_events or [])
         self.festival_store = FestivalStateStore()
         self.festival_state = self.festival_store.load()
         self.festival_events: list[dict] = list(self.festival_state.get("events") or [])
@@ -29868,7 +29871,8 @@ class KeywordApp(ctk.CTk):
         self.public_data_page.grid_columnconfigure(0, weight=1)
         self.public_data_page.grid_rowconfigure(1, weight=1)
         _update_packaged_startup_splash("7/8 공공데이터 준비 중...")
-        self._build_public_data_page()
+        if os.name != "nt":
+            self._build_public_data_page()
 
         self.prompts_page = ctk.CTkFrame(self.main_area, fg_color="transparent")
         if os.name != "nt":
@@ -30537,9 +30541,14 @@ class KeywordApp(ctk.CTk):
         visible_width = max(1, canvas.winfo_width())
         content_width = self.home_control_top.winfo_reqwidth()
         total_width = max(visible_width, content_width)
+        needs_scrollbar = content_width > visible_width + 2
+        layout = (total_width, canvas.winfo_height(), needs_scrollbar)
+        if getattr(self, "_home_control_layout", None) == layout:
+            return
+        self._home_control_layout = layout
         canvas.itemconfigure(self.home_control_window, width=total_width)
-        canvas.configure(scrollregion=(0, 0, total_width, canvas.winfo_height()))
-        if content_width > visible_width + 2:
+        canvas.configure(scrollregion=(0, 0, total_width, layout[1]))
+        if needs_scrollbar:
             self.home_control_scrollbar.grid(row=1, column=0, sticky="ew", pady=(3, 0))
         else:
             self.home_control_scrollbar.grid_remove()
@@ -30915,6 +30924,15 @@ class KeywordApp(ctk.CTk):
                 self._schedule_adsense_refresh(int(remaining * 1000) + 100)
                 self._render_home_adsense_summary()
                 return
+            if os.name == "nt":
+                from windows_ui_resources import low_system_memory
+
+                if low_system_memory():
+                    self._adsense_refresh_error = "Windows 메모리 여유가 생기면 애드센스 수익을 다시 조회합니다."
+                    self._schedule_adsense_refresh(30_000)
+                    self._render_home_adsense_summary()
+                    self._render_adsense_settings_summary()
+                    return
         self._cancel_adsense_refresh_timer()
         self._adsense_last_attempt = time.monotonic()
         self._adsense_refresh_error = ""
@@ -49343,18 +49361,7 @@ class KeywordApp(ctk.CTk):
             self._restore_writing_target_prompt(active_target)
             self._load_prompt_set_into_boxes(self.active_prompt_platform)
         if hasattr(self, "public_data_key_entry"):
-            self.public_data_key_entry.insert(0, self.wordpress_settings.public_data_api_key)
-            self.public_data_keyword_entry.insert(0, self.wordpress_settings.public_data_keyword)
-            self.public_data_region_entry.insert(0, self.wordpress_settings.public_data_region)
-            self.public_data_type_menu.set(self.wordpress_settings.public_data_type or "행사/축제")
-            self.public_data_start_entry.insert(0, time.strftime("%Y-%m-%d"))
-            self.selected_public_event_var.set(self.wordpress_settings.public_data_selected_seq)
-            self._render_public_data_events(self.wordpress_settings.public_data_events or [])
-            if self.wordpress_settings.public_data_events:
-                self.public_data_status_label.configure(
-                    text=f"저장된 공공데이터 행사정보 {len(self.wordpress_settings.public_data_events)}개를 복원했습니다.",
-                    text_color="#48d980",
-                )
+            self._restore_public_data_fields()
         self.thumbnail_presets = normalize_thumbnail_presets(
             self.wordpress_settings.thumbnail_presets,
             legacy=self.wordpress_settings,
@@ -49379,6 +49386,21 @@ class KeywordApp(ctk.CTk):
         )
         self._update_quick_status("워드프레스 연결 전", "검사 버튼으로 실제 연결을 확인해 주세요.", "#9da7ba")
         self.password_entry.focus()
+
+    def _restore_public_data_fields(self) -> None:
+        settings = self.wordpress_settings
+        self.public_data_key_entry.insert(0, settings.public_data_api_key)
+        self.public_data_keyword_entry.insert(0, settings.public_data_keyword)
+        self.public_data_region_entry.insert(0, settings.public_data_region)
+        self.public_data_type_menu.set(settings.public_data_type or "행사/축제")
+        self.public_data_start_entry.insert(0, time.strftime("%Y-%m-%d"))
+        self.selected_public_event_var.set(settings.public_data_selected_seq)
+        self._render_public_data_events(settings.public_data_events or [])
+        if settings.public_data_events:
+            self.public_data_status_label.configure(
+                text=f"저장된 공공데이터 행사정보 {len(settings.public_data_events)}개를 복원했습니다.",
+                text_color="#48d980",
+            )
 
     def _is_tistory_v2_writing(self) -> bool:
         return self.__dict__.get("writing_variant", "writing") == "tistory_v2"
@@ -49715,6 +49737,12 @@ class KeywordApp(ctk.CTk):
                         dimmer.detach(help_dialog)
         if page_name not in self._page_frame_map():
             page_name = "home"
+        if page_name == "public_data" and not hasattr(self, "public_data_scroll"):
+            self._build_public_data_page()
+            self._restore_public_data_fields()
+            self._tag_mousewheel_descendants(self.public_data_page)
+            self._tag_text_input_descendants(self.public_data_page)
+            self._install_menu_help("public_data", self.public_data_page)
         if page_name in {"writing", "tistory_v2"} and not self._set_writing_variant(page_name):
             return
         if page_name == "keywords":
@@ -49772,7 +49800,10 @@ class KeywordApp(ctk.CTk):
             self._render_home_adsense_summary()
             if not windows or not self.home_keywords_loaded:
                 self.after(80, self._load_home_dashboard_keywords)
-            self.after(650, self._start_adsense_refresh)
+            if windows:
+                self._schedule_adsense_refresh(8_000)
+            else:
+                self.after(650, self._start_adsense_refresh)
         if page_name in {"writing", "tistory_v2"}:
             self._refresh_home_blog_menus()
             if not windows:
@@ -58390,8 +58421,10 @@ if __name__ == "__main__":
 
                 start_frozen_startup_probe(app, Path(startup_test_report), app_started)
         if os.name == "nt":
+            from windows_ui_resources import read_gui_resources
             from windows_ui_watchdog import watch_ui_loop
 
+            append_runtime_log("windows-ui", f"v{APP_VERSION} 시작 · {read_gui_resources()}")
             stop_ui_watchdog = watch_ui_loop(app, DATA_DIR / "blog-helper-ui-hang.log")
             try:
                 app.mainloop()

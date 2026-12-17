@@ -5,6 +5,7 @@ import faulthandler
 import threading
 import time
 from pathlib import Path
+from windows_ui_resources import low_system_memory, read_gui_resources
 
 
 def watch_ui_loop(app, log_path: Path, *, stall_seconds: float = 15.0):
@@ -36,6 +37,7 @@ def watch_ui_loop(app, log_path: Path, *, stall_seconds: float = 15.0):
                 mode = "w" if log_path.exists() and log_path.stat().st_size >= 1_000_000 else "a"
                 with log_path.open(mode, encoding="utf-8") as log:
                     log.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] Windows UI heartbeat stalled\n")
+                    log.write(f"Resources: {read_gui_resources()} low_system_memory={low_system_memory()}\n")
                     log.flush()
                     faulthandler.dump_traceback(file=log, all_threads=True)
             except OSError:

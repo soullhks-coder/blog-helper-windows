@@ -138,6 +138,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           python tools/check_keyword_library_ui.py
           python tools/check_writing_ui.py
+          python tools/check_windows_ui_resources.py
 
       - name: Check writing UI in dark and light themes
         shell: pwsh
