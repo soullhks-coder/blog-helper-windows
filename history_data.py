@@ -10,7 +10,7 @@ from __future__ import annotations
 
 BLOG_HELPER_HISTORY: tuple[dict[str, object], ...] = (
     {
-        "date": "2026-12-17", "version": "v1.3.33", "category": "Windows 실행 안정화",
+        "date": "2026-12-17", "version": "v1.3.34", "category": "Windows 실행 안정화",
         "title": "Windows 홈 화면의 응답 지연과 시작 리소스 부담 완화",
         "request": "Windows 실행 중 응답 정지 및 메모리 리소스 부족 표시 점검",
         "changes": (

@@ -1,5 +1,6 @@
 """Verify startup laziness, memory backoff and native GUI handle stability."""
 from contextlib import ExitStack
+import faulthandler
 import os
 from pathlib import Path
 import sys
@@ -36,6 +37,9 @@ def main():
         try:
             errors = []
             app.report_callback_exception = lambda *error: errors.append(error)
+            # Map before scheduling quit: CTk's first Windows mainloop sets
+            # the title bar using an internal update() that can consume it.
+            app.update()
 
             def settle(milliseconds=40):
                 app.after(milliseconds, app.quit)
@@ -102,4 +106,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    faulthandler.dump_traceback_later(140, exit=True)
+    try:
+        main()
+    finally:
+        faulthandler.cancel_dump_traceback_later()

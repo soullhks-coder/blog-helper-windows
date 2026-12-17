@@ -206,8 +206,10 @@ def main():
             panel._load_deck(demo_deck)
             # Inventory lazy pages after exercising their navigation routes.
             previous_page = app.current_page
-            for page in ("keywords", "public_data"):
-                app._switch_page(page)
+            app._switch_page("keywords")
+            settle(100)
+            if not hasattr(app, "public_data_scroll"):
+                app._switch_page("public_data")
                 settle(100)
             app._switch_page(previous_page)
             missing = set(MENU_GUIDES) - set(app.menu_help_buttons) - {"v2.publish"}

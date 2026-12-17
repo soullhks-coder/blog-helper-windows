@@ -132,13 +132,17 @@ jobs:
         shell: pwsh
         run: python tools/test_windows_update_installer.py
 
+      - name: Check Windows UI resource usage and startup behavior
+        timeout-minutes: 3
+        shell: pwsh
+        run: python tools/check_windows_ui_resources.py
+
       - name: Check Windows menu transitions in both themes
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           python tools/check_keyword_library_ui.py
           python tools/check_writing_ui.py
-          python tools/check_windows_ui_resources.py
 
       - name: Check writing UI in dark and light themes
         shell: pwsh

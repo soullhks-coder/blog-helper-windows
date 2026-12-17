@@ -30543,7 +30543,7 @@ class KeywordApp(ctk.CTk):
         total_width = max(visible_width, content_width)
         needs_scrollbar = content_width > visible_width + 2
         layout = (total_width, canvas.winfo_height(), needs_scrollbar)
-        if getattr(self, "_home_control_layout", None) == layout:
+        if os.name == "nt" and getattr(self, "_home_control_layout", None) == layout:
             return
         self._home_control_layout = layout
         canvas.itemconfigure(self.home_control_window, width=total_width)
