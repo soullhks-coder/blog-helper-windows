@@ -2407,6 +2407,21 @@ def main() -> None:
             title_box.insert("1.0", "축제 제목 지침")
             article_box.delete("1.0", "end")
             article_box.insert("1.0", "축제 본문 지침\n둘째 줄")
+            assert set(app.prompt_copy_buttons) == set(app.prompt_expand_buttons)
+            for section, value in (("title", "축제 제목 지침"), ("article", "축제 본문 지침\n둘째 줄")):
+                key = ("wordpress", section)
+                button = app.prompt_copy_buttons[key]
+                assert int(button.grid_info()["column"]) < int(app.prompt_expand_buttons[key].grid_info()["column"])
+                button.invoke()
+                assert app.clipboard_get() == value
+            article_box.insert("end", "\n  공백 보존  \n")
+            app.prompt_copy_buttons[("wordpress", "article")].invoke()
+            assert app.clipboard_get() == "축제 본문 지침\n둘째 줄\n  공백 보존  \n"
+            article_box.delete("1.0", "end")
+            app.prompt_copy_buttons[("wordpress", "article")].invoke()
+            assert app.clipboard_get() == "축제 본문 지침\n둘째 줄\n  공백 보존  \n"
+            assert title_box.get("1.0", "end-1c") == "축제 제목 지침"
+            article_box.insert("1.0", "축제 본문 지침\n둘째 줄")
             app.prompt_action_buttons["copy"].invoke()
             copied = app_module.parse_prompt_bundle(app.clipboard_get())
             assert copied["name"] == "축제전용"

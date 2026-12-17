@@ -41624,6 +41624,7 @@ class KeywordApp(ctk.CTk):
         self.prompt_name_entries: dict[str, ctk.CTkEntry] = {}
         self.prompt_char_count_labels: dict[tuple[str, str], ctk.CTkLabel] = {}
         self.prompt_expand_buttons: dict[tuple[str, str], ctk.CTkButton] = {}
+        self.prompt_copy_buttons: dict[tuple[str, str], ctk.CTkButton] = {}
         self.prompt_expanded_dialog: ctk.CTkToplevel | None = None
         self.prompt_expanded_box: tk.Text | None = None
         self._prompt_expanded_source: tuple[str, str, str, tk.Text] | None = None
@@ -41805,6 +41806,17 @@ class KeywordApp(ctk.CTk):
                 )
                 count_label.grid(row=0, column=1, padx=(0, 8), sticky="e")
                 self.prompt_char_count_labels[(platform, section)] = count_label
+                box = self._prompt_textarea(frame, row=row + 1, height=height, padx=0)
+                copy_icon = self._bootstrap_sidebar_icon_image("copy", palette["text"], 16)
+                copy_button = ctk.CTkButton(
+                    label_row, text="" if copy_icon is not None else "복사",
+                    image=copy_icon, width=32, height=28, corner_radius=8,
+                    fg_color=palette["button"], hover_color=palette["button_hover"],
+                    text_color=palette["text"],
+                    command=lambda source=box, label=section_label: self._copy_prompt_section(source, label),
+                )
+                copy_button.grid(row=0, column=2, padx=(0, 4), sticky="e")
+                self.prompt_copy_buttons[(platform, section)] = copy_button
                 expand_icon = self._bootstrap_sidebar_icon_image("arrows-angle-expand", palette["text"], 16)
                 expand_button = ctk.CTkButton(
                     label_row, text="" if expand_icon is not None else "↗",
@@ -41813,9 +41825,8 @@ class KeywordApp(ctk.CTk):
                     text_color=palette["text"],
                     command=lambda target=platform, field=section: self._open_expanded_prompt_editor(target, field),
                 )
-                expand_button.grid(row=0, column=2, sticky="e")
+                expand_button.grid(row=0, column=3, sticky="e")
                 self.prompt_expand_buttons[(platform, section)] = expand_button
-                box = self._prompt_textarea(frame, row=row + 1, height=height, padx=0)
                 if section == "title":
                     self.prompt_title_boxes[platform] = box
                 else:
@@ -53065,6 +53076,26 @@ class KeywordApp(ctk.CTk):
         safe_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name).strip(". ")[:80] or "프롬프트"
         file_name = f"{labels[platform]}-{safe_name}.txt"
         return format_prompt_bundle(platform, name, title_prompt, article_prompt), file_name
+
+    def _copy_prompt_section(self, box: tk.Text, section_label: str) -> None:
+        palette = self._theme_palette()
+        try:
+            contents = box.get("1.0", "end-1c")
+            if not contents:
+                self.prompt_feedback_label.configure(
+                    text=f"{section_label}에 복사할 내용이 없습니다.", text_color=palette["muted"],
+                )
+                return
+            self.clipboard_clear()
+            self.clipboard_append(contents)
+        except tk.TclError:
+            self.prompt_feedback_label.configure(
+                text=f"{section_label}을 클립보드에 복사하지 못했습니다.", text_color="#e05252",
+            )
+            return
+        self.prompt_feedback_label.configure(
+            text=f"{section_label}을 복사했습니다.", text_color=palette["accent"],
+        )
 
     def _copy_current_prompt_bundle(self) -> None:
         try:

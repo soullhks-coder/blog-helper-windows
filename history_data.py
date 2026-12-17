@@ -10,6 +10,12 @@ from __future__ import annotations
 
 BLOG_HELPER_HISTORY: tuple[dict[str, object], ...] = (
     {
+        "date": "2026-12-17", "version": "v1.3.35", "category": "프롬프트 관리",
+        "title": "제목 지침과 본문 지침 개별 복사",
+        "request": "프롬프트 지침별로 복사 아이콘 추가",
+        "changes": ("제목 지침과 본문 지침 옆 복사 아이콘을 누르면 현재 입력한 내용을 클립보드에 복사합니다.",),
+    },
+    {
         "date": "2026-12-17", "version": "v1.3.34", "category": "Windows 실행 안정화",
         "title": "Windows 홈 화면의 응답 지연과 시작 리소스 부담 완화",
         "request": "Windows 실행 중 응답 정지 및 메모리 리소스 부족 표시 점검",
